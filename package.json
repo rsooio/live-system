@@ -1,0 +1,14 @@
+{
+  "name": "live-model",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "play": "node --experimental-vm-modules --disable-warning=ExperimentalWarning src/main.ts",
+    "test": "node --experimental-vm-modules --disable-warning=ExperimentalWarning src/smoke.ts",
+    "reset:agent": "rm -rf workspace/agent && cp -r seed/agent workspace/agent"
+  },
+  "dependencies": {
+    "@jspm/generator": "^2.19.1"
+  }
+}
