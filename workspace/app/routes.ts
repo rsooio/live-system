@@ -6,15 +6,27 @@
  *
  * 对话后端是 /agent/main.ts 的 ask(input, { onEvent })：同样用 loader 稳定句柄持有，
  *   reload('/agent/main.ts') -> 下一条请求即用新实现。
- * ask 边跑边通过 onEvent 推 assistant / tool_call / tool_result / error，
- * routes 把这些事件逐行写成 NDJSON，页面按 ev.type 渲染。
  *
- * 对话历史放 state.chat.turns（和 agent 的 state.messages 分开：messages 给模型看，
- * turns 给页面刷新后重放），每轮一个 turn 对象 { role, content, ts, steps }。
+ * 多会话：会话仓库在 /app/chats.ts（state.chats），页面在 /app/page.ts。
+ * 每个会话各自有一份 turns（页面重放用），以及一份给模型看的 messages
+ * （state.conv[id].messages —— 切换会话时把上下文换掉，互不污染）。
+ *
+ * 路由：
+ *   GET  /                    聊天页面（侧边栏 + 多会话）
+ *   GET  /api/history?chat=   当前会话 turns + 会话列表
+ *   GET  /api/chats           会话列表
+ *   POST /api/chats           新建会话
+ *   POST /api/chats/delete    删除会话
+ *   POST /api/rename          会话改名
+ *   POST /api/chat            {"message","chat"} -> NDJSON 事件流
+ *   POST /api/reset           清空当前会话
+ *   GET  /api/health, /api/stats
  *
  * 导出契约：handle(req, res) -> Promise<void>
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import * as pageMod from './page.ts';
+import * as chatsMod from './chats.ts';
 
 const g = globalThis as any;
 
@@ -25,12 +37,17 @@ function mainHandle(): Promise<any> {
   return g.appHandles.main;
 }
 
-/** 页面重放用的历史（存 globalThis.state，跨 reload 保留）。 */
-function chatStore(): { turns: any[] } {
+/** 每个会话给模型看的 messages，按会话 id 分开存。 */
+function convMessages(id: string): any[] {
   g.state ??= {};
-  g.state.chat ??= { turns: [] };
-  g.state.chat.turns ??= [];
-  return g.state.chat;
+  g.state.conv ??= {};
+  g.state.conv[id] ??= { messages: [] };
+  g.state.conv[id].messages ??= [];
+  return g.state.conv[id].messages;
+}
+
+function dropConv(id: string): void {
+  if (g.state?.conv) delete g.state.conv[id];
 }
 
 async function readJson(req: IncomingMessage): Promise<any> {
@@ -50,160 +67,19 @@ const json = (res: ServerResponse, status: number, body: unknown) => {
   res.end(JSON.stringify(body));
 };
 
-/** 同一个会话同时只允许一个 ask 在跑（页面也会禁用发送按钮）。 */
-const busy = { value: false };
+/** 同一个进程同时只允许一个 ask 在跑（页面也会禁用发送按钮）。 */
+const busy = { value: false, chat: null as string | null };
 
-const page = () => `<!doctype html>
-<html lang="zh">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent Chat</title>
-<style>
-  :root{color-scheme:light}
-  *{box-sizing:border-box}
-  body{margin:0;font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
-       background:#f6f8fa;color:#1f2328;display:flex;flex-direction:column;height:100vh}
-  header{padding:12px 18px;border-bottom:1px solid #d0d7de;display:flex;gap:12px;align-items:center;background:#fff}
-  header h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.02em}
-  header .dot{width:8px;height:8px;border-radius:50%;background:#1a7f37;box-shadow:0 0 6px #1a7f3788}
-  header button{margin-left:auto;background:#f6f8fa;color:#1f2328;border:1px solid #d0d7de;
-                border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px}
-  header button:hover{background:#eaeef2}
-  #log{flex:1;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:14px}
-  .msg{max-width:min(760px,92%);padding:10px 14px;border-radius:12px;white-space:pre-wrap;word-break:break-word}
-  .user{align-self:flex-end;background:#0969da;color:#fff;border-bottom-right-radius:4px}
-  .assistant{align-self:flex-start;background:#fff;border:1px solid #d0d7de;border-bottom-left-radius:4px}
-  .tool{align-self:flex-start;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;
-         color:#59636e;background:#eef1f4;border:1px dashed #d0d7de;border-radius:8px;
-         padding:6px 10px;max-width:min(760px,92%);white-space:pre-wrap;overflow-wrap:anywhere;
-         max-height:200px;overflow:auto}
-  .tool b{color:#0969da;font-weight:600}
-  .pending{opacity:.65}
-  #form{display:flex;gap:10px;padding:14px 18px;border-top:1px solid #d0d7de;background:#fff}
-  textarea{flex:1;resize:none;height:52px;background:#fff;color:#1f2328;border:1px solid #d0d7de;
-           border-radius:8px;padding:10px 12px;font:inherit}
-  textarea::placeholder{color:#8c959f}
-  textarea:focus{outline:none;border-color:#0969da;box-shadow:0 0 0 3px #0969da26}
-  #send{background:#0969da;color:#fff;border:0;border-radius:8px;padding:0 20px;font:inherit;font-weight:600;cursor:pointer}
-  #send:hover{background:#0860c4}
-  #send:disabled{opacity:.5;cursor:not-allowed}
-  .err{color:#cf222e}
-  header .badge{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#0969da;
-                background:#f6f8fa;border:1px solid #d0d7de;border-radius:999px;padding:3px 10px}
-</style>
-</head>
-<body>
-<header><span class="dot"></span><h1>Agent Chat</h1><span id="badge" class="badge">v2</span><button id="reset">新会话</button></header>
-<div id="log"></div>
-<form id="form">
-  <textarea id="input" placeholder="问点什么…  (Enter 发送，Shift+Enter 换行)" autofocus></textarea>
-  <button id="send" type="submit">发送</button>
-</form>
-<script>
-const log = document.getElementById('log');
-const form = document.getElementById('form');
-const input = document.getElementById('input');
-const send = document.getElementById('send');
-
-function scroll(){ log.scrollTop = log.scrollHeight; }
-function el(cls, text){ const d = document.createElement('div'); d.className = 'msg ' + cls; if (text != null) d.textContent = text; return d; }
-function addMessage(cls, text){ const n = el(cls, text); log.appendChild(n); scroll(); return n; }
-
-let busy = false;
-
-function handleEvent(ev){
-  if (ev.type === 'assistant') addMessage('assistant', ev.text);
-  else if (ev.type === 'tool_call') addMessage('tool', '-> ' + ev.name + ' ' + String(ev.args || '').slice(0, 300));
-  else if (ev.type === 'tool_result') addMessage('tool', '<- ' + (ev.text || '').slice(0, 500));
-  else if (ev.type === 'error') addMessage('assistant err', 'Error: ' + ev.text);
-}
-
-async function sendMessage(text){
-  if (busy || !text.trim()) return;
-  busy = true; send.disabled = true;
-  addMessage('user', text);
-  try {
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({ message: text }),
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + (await res.text()));
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    for (;;) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, {stream: true});
-      let idx;
-      while ((idx = buf.indexOf('\\n')) >= 0) {
-        const line = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 1);
-        if (!line) continue;
-        let ev; try { ev = JSON.parse(line); } catch { continue; }
-        handleEvent(ev);
-      }
-      scroll();
-    }
-  } catch (e) {
-    addMessage('assistant err', 'Error: ' + (e && e.message ? e.message : e));
-  } finally {
-    busy = false; send.disabled = false; input.focus();
-  }
-}
-
-form.addEventListener('submit', (e) => {
-  e.preventDefault();
-  const text = input.value;
-  input.value = '';
-  sendMessage(text);
-});
-input.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
-});
-document.getElementById('reset').addEventListener('click', async () => {
-  await fetch('/api/reset', {method:'POST'});
-  log.innerHTML = '';
-});
-
-const badge = document.getElementById('badge');
-async function refreshStats(){
-  try {
-    const r = await fetch('/api/stats');
-    if (!r.ok) return;
-    const s = await r.json();
-    badge.textContent = 'v2 · turns ' + s.turns + (s.busy ? ' · busy' : '') + ' · pid ' + s.pid;
-  } catch (e) { /* 状态徽标失败不影响聊天 */ }
-}
-refreshStats();
-setInterval(refreshStats, 5000);
-
-(async () => {
-  try {
-    const r = await fetch('/api/history');
-    if (!r.ok) return;
-    const h = await r.json();
-    for (const t of h.turns || []) {
-      if (t.role === 'user') { addMessage('user', t.content); continue; }
-      const steps = t.steps && t.steps.length ? t.steps : [{type: 'assistant', text: t.content}];
-      for (const s of steps) handleEvent(s);
-    }
-    scroll();
-  } catch (e) { /* 历史加载失败不影响聊天 */ }
-})();
-</script>
-</body>
-</html>`;
+const NOW = () => Date.now();
 
 export async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const method = (req.method ?? 'GET').toUpperCase();
-  const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const path = url.pathname;
 
   if (method === 'GET' && path === '/') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(page());
+    res.end(pageMod.page());
     return;
   }
 
@@ -215,37 +91,91 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       port: (res.socket as any)?.localPort ?? null,
       serverStartedAt: g.appServer?.startedAt ?? null,
       busy: busy.value,
+      busyChat: busy.chat,
       mainAskType: typeof main.ask,
-      turns: chatStore().turns.length,
+      turns: chatsMod.get(chatsMod.store().active)?.turns?.length ?? 0,
+      chats: chatsMod.list().length,
+      active: chatsMod.store().active,
       routesLoadedAt: loadStamp.at,
     });
     return;
   }
 
   if (method === 'GET' && path === '/api/stats') {
+    const active = chatsMod.store().active;
     json(res, 200, {
-      messages: (g.state?.messages ?? []).length,
-      turns: chatStore().turns.length,
+      messages: (g.state?.conv?.[active]?.messages ?? []).length,
+      turns: chatsMod.get(active)?.turns?.length ?? 0,
+      chats: chatsMod.list().length,
       busy: busy.value,
       pid: process.pid,
     });
     return;
   }
 
+  if (method === 'GET' && path === '/api/chats') {
+    json(res, 200, { active: chatsMod.store().active, chats: chatsMod.list(), busy: busy.value, busyChat: busy.chat });
+    return;
+  }
+
   if (method === 'GET' && path === '/api/history') {
-    json(res, 200, { turns: chatStore().turns });
+    const chatId = url.searchParams.get('chat') ?? undefined;
+    json(res, 200, { ...chatsMod.historyOf(chatId), busy: busy.value, busyChat: busy.chat });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/chats') {
+    const chat = chatsMod.create();
+    json(res, 200, { chat: { id: chat.id, title: chat.title }, active: chat.id, chats: chatsMod.list() });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/chats/delete') {
+    const body = await readJson(req);
+    const id = String(body?.id ?? '');
+    const active = chatsMod.store().active;
+    if (id === active && busy.value) {
+      json(res, 409, { error: '该会话正在处理中，稍后再删' });
+      return;
+    }
+    if (!chatsMod.alive(id)) {
+      json(res, 404, { error: 'no such chat', id });
+      return;
+    }
+    chatsMod.remove(id);
+    dropConv(id);
+    json(res, 200, { ok: true, active: chatsMod.store().active, chats: chatsMod.list() });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/rename') {
+    const body = await readJson(req);
+    const id = String(body?.id ?? '');
+    const c = chatsMod.get(id);
+    if (!c) {
+      json(res, 404, { error: 'no such chat', id });
+      return;
+    }
+    c.title = String(body?.title ?? '').trim().slice(0, 60) || c.title;
+    c.updatedAt = NOW();
+    json(res, 200, { ok: true, chat: { id: c.id, title: c.title }, chats: chatsMod.list() });
     return;
   }
 
   if (method === 'POST' && path === '/api/reset') {
-    if (busy.value || g.state?.asking) {
+    if (busy.value) {
       json(res, 409, { error: 'agent is busy; cannot reset during an ask' });
       return;
     }
-    chatStore().turns = [];
-    // 顺手清掉给模型看的对话上下文，否则"新会话"名不副实
-    if (g.state) g.state.messages = [];
-    json(res, 200, { ok: true });
+    const body = await readJson(req);
+    const id = body?.chat && chatsMod.alive(String(body.chat)) ? String(body.chat) : chatsMod.store().active;
+    const c = chatsMod.get(id);
+    if (c) {
+      c.turns = [];
+      c.updatedAt = NOW();
+    }
+    dropConv(id);
+    json(res, 200, { ok: true, chat: id, chats: chatsMod.list() });
     return;
   }
 
@@ -261,6 +191,10 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
+    // 目标会话：指定且存在就用它，否则用 active（没有会话就新建一个）
+    let chat = body?.chat && chatsMod.alive(String(body.chat)) ? chatsMod.get(String(body.chat)) : chatsMod.get(chatsMod.store().active);
+    if (!chat) chat = chatsMod.create();
+
     res.writeHead(200, {
       'content-type': 'application/x-ndjson; charset=utf-8',
       'cache-control': 'no-cache',
@@ -271,21 +205,39 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       if (!res.writableEnded) res.write(JSON.stringify(ev) + '\n');
     };
 
+    // 先告诉页面这轮落在哪个会话（页面可能还没拿到 id）
+    send({ type: 'chat', chat: chat.id });
+
     // 先把 user turn 入历史（页面刷新也能看到自己说过的话）
-    const store = chatStore();
-    store.turns.push({ role: 'user', content: message, ts: Date.now(), steps: [] });
+    chat.turns.push({ role: 'user', content: message, ts: NOW(), steps: [] });
+    chatsMod.touch(chat.id, { title: message });
+    send({ type: 'chats', chats: chatsMod.list(), active: chat.id });
+
+    // 把该会话给模型看的上下文交给 /agent/main.ts（它用 state.messages）
+    g.state ??= {};
+    // 注意：ask 每次开头都会把 state.messages 当上下文用，这里按会话换掉
+    const conv = convMessages(chat.id);
+    g.state.messages = conv;
 
     busy.value = true;
+    busy.chat = chat.id;
+    // 上一轮 ask 异常中断可能留下 state.asking=true，会误报 reentrant；这里先复位
+    g.state.asking = false;
     try {
       const main = await mainHandle();
       // ask 边跑边把事件推给 send，跑完返回 turn（含 steps），放进历史供刷新后重放
       const turn = await main.ask(message, { onEvent: send });
-      if (turn && typeof turn === 'object') store.turns.push(turn);
-      else store.turns.push({ role: 'assistant', content: String(turn ?? ''), ts: Date.now(), steps: [] });
+      if (turn && typeof turn === 'object') chat.turns.push(turn);
+      else chat.turns.push({ role: 'assistant', content: String(turn ?? ''), ts: NOW(), steps: [] });
+      // ask 的 state.messages 就是 conv（同一数组），落回去即可
+      g.state.conv[chat.id] = { messages: g.state.messages ?? conv };
+      chat.updatedAt = NOW();
+      send({ type: 'chats', chats: chatsMod.list(), active: chat.id });
     } catch (error) {
       send({ type: 'error', text: String((error as Error)?.message ?? error) });
     } finally {
       busy.value = false;
+      busy.chat = null;
       if (!res.writableEnded) res.end();
     }
     return;

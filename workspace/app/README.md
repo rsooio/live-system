@@ -10,11 +10,23 @@
   `host.loader.import(host.workspace.url('/app/routes.ts'))`。
   所以 `reload('/app/routes.ts')` 之后，下一条请求直接用新导出——**server 不重启、端口不掉**。
 - `routes.ts` — 路由表 + 请求处理，导出 `handle(req, res)`。
-  - `GET  /`         — 聊天页面（单文件内联 HTML/CSS/JS）
-  - `POST /api/chat` — `{"message":"..."}` → NDJSON 事件流：`assistant` / `tool_call` / `tool_result` / `error`
-  - `GET  /api/history` — `{turns: ChatTurn[]}`（每个 turn 带 `role`/`content`/`steps`，页面直接重放）
-  - `POST /api/reset`、`GET /api/health`
+  - `GET  /`         — 聊天页面（`page.ts`：亮色主题 + 左侧会话栏）
+  - `POST /api/chat` — `{"message":"...","chat":"<id>"}` → NDJSON 事件流：
+    `chat`（这轮落在哪个会话）/ `chats`（会话列表）/ `assistant` / `tool_call` / `tool_result` / `error`
+  - `GET  /api/chats` — `{active, chats: [{id,title,updatedAt,turns,preview}]}`
+  - `POST /api/chats` — 新建会话，返回 `{chat, chats}`
+  - `POST /api/chats/delete` — `{"id"}`
+  - `POST /api/rename` — `{"id","title"}`
+  - `GET  /api/history?chat=<id>` — `{active, turns, chats}`（每个 turn 带 `role`/`content`/`steps`）
+  - `POST /api/reset` — `{"chat"}` 清空某个会话（缺省为当前会话）
+  - `GET /api/health`、`GET /api/stats`（都带 `chats` / `active`）
   - 同一时刻只跑一个 ask，重复请求返回 `409`（页面也会禁用发送按钮）。
+- `page.ts` — 聊天页面（`STYLE` / `SCRIPT` / `page()`），左侧栏列出会话，点条目切换，
+  `×` 删除，「新会话」新建；刷新后按 `active` 恢复上次会话。
+- `chats.ts` — 多会话仓库，存 `state.chats = {order, items, active}`；首次启动会把旧的
+  单会话 `state.chat.turns` 迁移成一个会话。每个会话给模型看的上下文单独存在
+  `state.conv[<chatId>].messages`，`/api/chat` 用哪条会话就把 `state.messages` 换成它，
+  切换会话不会串上下文。
 - `agent.ts` — 对话后端，**`/api/chat` 真正调用的模块**。
   `ask(input, { onEvent })` 逐步把 `assistant` / `tool_call` / `tool_result` / `error` 事件推给
   `onEvent`（routes 直接把这些事件写进 NDJSON），并返回一个 `ChatTurn`：
@@ -28,10 +40,13 @@
 
 | type | 字段 | 页面行为 |
 |---|---|---|
-| `assistant` | `text` | 左侧气泡 |
-| `tool_call` | `name`, `args` | `-> name args(前 300 字)` |
-| `tool_result` | `name`, `text` | `<- text(前 500 字)` |
+| `assistant` | `text` | 左侧气泡，极简 markdown 渲染（围栏代码块 / 行内 code / 粗体 / 标题 / 列表 / 段落） |
+| `tool_call` | `name`, `args` | 生成一张**工具卡**（`<details>`）：单行 summary = caret + 工具名胶囊 + 一行摘要 + `running` + 黄点 |
+| `tool_result` | `name`, `text` | 填进对应工具卡：summary 换成耗时/状态点，展开后是 arguments / result 两块 `<pre>`（可滚动，长输出不挤扁） |
 | `error` | `text` | 红色错误气泡 |
+
+工具卡默认折叠、单行 38px 高；一个 turn 里有多张卡时底部有「展开全部工具调用 (n)」按钮。
+工具结果不再以纯文本气泡输出，而是收进卡片里的 `<pre>`（等宽、带边框、最大高度 320px）。
 
 `/api/history` 返回的每个 turn 带 `steps`（同样的四种事件），所以刷新页面能把上一轮
 （含工具调用）完整重放出来。
