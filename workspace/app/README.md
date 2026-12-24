@@ -1,38 +1,81 @@
 # /app — agent 交互应用
 
-全部跑在同一个 Node 进程里，和模块加载器共享 `globalThis`。
+一个可以日常使用的本地 agent 聊天界面：左边是会话列表，右边是对话与工具调用，
+所有内容跑在同一个 Node 进程里，和模块加载器、工作区文件系统共享 `globalThis`。
+
+## 快速开始
+
+```bash
+# 1) 起服务（默认 3456；被占用会自动顺延到后续空闲端口，实际端口见返回的 url）
+npm run play                      # 若 /app/boot.ts 存在会自动拉起交互应用
+
+# 2) 打开浏览器
+open http://127.0.0.1:3456
+```
+
+在输入框里提问（Enter 发送，Shift+Enter 换行）。agent 会读/写工作区文件、执行代码，
+工具调用以可折叠卡片展示；回答支持 markdown。
+
+常用接口（curl 可直接用）：
+
+```bash
+curl -s localhost:3456/api/health
+curl -s localhost:3456/api/chats
+curl -s -X POST localhost:3456/api/chats -H 'content-type: application/json' -d '{}'
+curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
+     -d '{"message":"看看 /app 下有哪些文件","chat":"<会话 id>"}'   # NDJSON 流
+```
+
+## 界面
+
+- **侧边栏**：顶部是品牌行（logo + `Agent Chat` + 在线状态点）和整宽的「＋ 新建会话」按钮；
+  下面是会话列表，条目标题取首条用户消息、带 turn 数与最后一句预览，悬停出现 `×` 删除，
+  正在处理的那条显示黄点；底部一行是 pid 与会话数。
+- **主区**：标题栏显示当前会话名与 `v4 · turns n · chats m` 徽标；消息区是对话流；
+  底部是输入框与发送按钮（agent 处理中会禁用）。
+- **工具卡**：`tool_call` 与 `tool_result` 配对成一张 `<details>` 卡片。折叠时是 38px 的单行条
+  （`▶` + 工具名胶囊 + 一行摘要 + 耗时/状态 + 状态点），展开后是 arguments / result 两块
+  `<pre>`（等宽、带边框、可滚动）。一个 turn 有多张卡时底部有「展开全部工具调用 (n)」。
+- **正文**：assistant 文本走极简 markdown（围栏代码块 / 行内 code / 粗体 / 标题 / 列表 / 段落）。
+- 刷新页面会按当前会话重放历史（包括每一步工具调用）；切换会话互不串上下文。
 
 ## 文件
 
 - `server.ts` — `node:http`，**只负责监听和分发**。
-  `export async function start(port = 3456): Promise<{ server, url }>`，另有 `stop()` / `isRunning()` / `url()`。
-  它不 import routes，而是用 loader 的**稳定命名空间句柄**持有 `/app/routes.ts`：
-  `host.loader.import(host.workspace.url('/app/routes.ts'))`。
-  所以 `reload('/app/routes.ts')` 之后，下一条请求直接用新导出——**server 不重启、端口不掉**。
-- `routes.ts` — 路由表 + 请求处理，导出 `handle(req, res)`。
-  - `GET  /`         — 聊天页面（`page.ts`：亮色主题 + 左侧会话栏）
-  - `POST /api/chat` — `{"message":"...","chat":"<id>"}` → NDJSON 事件流：
-    `chat`（这轮落在哪个会话）/ `chats`（会话列表）/ `assistant` / `tool_call` / `tool_result` / `error`
-  - `GET  /api/chats` — `{active, chats: [{id,title,updatedAt,turns,preview}]}`
-  - `POST /api/chats` — 新建会话，返回 `{chat, chats}`
-  - `POST /api/chats/delete` — `{"id"}`
-  - `POST /api/rename` — `{"id","title"}`
-  - `GET  /api/history?chat=<id>` — `{active, turns, chats}`（每个 turn 带 `role`/`content`/`steps`）
-  - `POST /api/reset` — `{"chat"}` 清空某个会话（缺省为当前会话）
-  - `GET /api/health`、`GET /api/stats`（都带 `chats` / `active`）
-  - 同一时刻只跑一个 ask，重复请求返回 `409`（页面也会禁用发送按钮）。
-- `page.ts` — 聊天页面（`STYLE` / `SCRIPT` / `page()`），左侧栏列出会话，点条目切换，
-  `×` 删除，「新会话」新建；刷新后按 `active` 恢复上次会话。
-- `chats.ts` — 多会话仓库，存 `state.chats = {order, items, active}`；首次启动会把旧的
+  `export async function start(port = 3456)` 返回 `{ server, url }`，另有 `stop()` / `isRunning()` / `url()`。
+  它不 import routes，而是用 loader 的**稳定命名空间句柄**持有 `/app/routes.ts`，
+  所以 `reload('/app/routes.ts')` 之后下一条请求就用新导出——**server 不重启、端口不掉**。
+- `routes.ts` — 路由表 + 请求处理，导出 `handle(req, res)`（见下方接口表）。
+- `page.ts` — 页面本身，导出 `STYLE` / `SCRIPT` / `page()`。单文件内联 HTML/CSS/JS，
+  亮色主题；`SCRIPT` 里是会话列表、NDJSON 流式渲染、工具卡与工具条。
+- `chats.ts` — 多会话仓库，存 `state.chats = { order, items, active }`；首次启动会把旧的
   单会话 `state.chat.turns` 迁移成一个会话。每个会话给模型看的上下文单独存在
-  `state.conv[<chatId>].messages`，`/api/chat` 用哪条会话就把 `state.messages` 换成它，
-  切换会话不会串上下文。
-- `agent.ts` — 对话后端，**`/api/chat` 真正调用的模块**。
-  `ask(input, { onEvent })` 逐步把 `assistant` / `tool_call` / `tool_result` / `error` 事件推给
-  `onEvent`（routes 直接把这些事件写进 NDJSON），并返回一个 `ChatTurn`：
-  `{ role:'assistant', content, ts, steps }`。历史存在 `state.chat`（`messages` + `turns`），
-  另有 `history()` / `reset()`。工具来自 `/agent/tools.ts`（`tools` / `invoke`）。
-- `boot.ts` — 薄封装：`ensure()` 返回 `{server, url, port, restarted}`。
+  `state.conv[<chatId>].messages`，`/api/chat` 用哪条会话就把 `state.messages` 换成它。
+- `agent.ts` — 早期独立的对话循环（`ask(input, { onEvent })`，历史存 `state.chat`）。
+  现在的 `/api/chat` 走 `/agent/main.ts`；这个文件保留给直接调用与对照。
+- `boot.ts` — 薄封装：`ensure()` 返回 `{ server, url, port, restarted }`，另有 `stop()` / `isRunning()`。
+
+真正的对话循环和工具在 `/agent/`：`main.ts`（`ask` + 事件流）、`prompt.ts`（系统提示）、
+`tools.ts`（`tools` / `invoke`，即 list_files / read_file / write_file / delete_file / run）。
+改了 `/agent/*.ts` 记得 `reload`，下一条用户消息起用新实现。
+
+## HTTP 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | 聊天页面 |
+| POST | `/api/chat` | `{"message","chat"}` → NDJSON 事件流（见下节） |
+| GET | `/api/chats` | `{active, chats: [{id,title,updatedAt,turns,preview}], busy, busyChat}` |
+| POST | `/api/chats` | 新建会话，返回 `{chat, active, chats}` |
+| POST | `/api/chats/delete` | `{"id"}` |
+| POST | `/api/rename` | `{"id","title"}` |
+| GET | `/api/history?chat=<id>` | `{active, turns, chats}`，每个 turn 带 `role`/`content`/`steps` |
+| POST | `/api/reset` | `{"chat"}` 清空某个会话（缺省为当前会话） |
+| GET | `/api/health` | `{ok, pid, port, serverStartedAt, busy, busyChat, mainAskType, turns, chats, active, routesLoadedAt}` |
+| GET | `/api/stats` | `{messages, turns, chats, busy, pid}` |
+
+同一时刻只跑一个 ask，重复请求返回 `409`（页面也会禁用发送按钮）。
+当前会话正在处理时不允许删除它，同样返回 `409`。
 
 ## 事件流契约
 
@@ -40,30 +83,36 @@
 
 | type | 字段 | 页面行为 |
 |---|---|---|
-| `assistant` | `text` | 左侧气泡，极简 markdown 渲染（围栏代码块 / 行内 code / 粗体 / 标题 / 列表 / 段落） |
-| `tool_call` | `name`, `args` | 生成一张**工具卡**（`<details>`）：单行 summary = caret + 工具名胶囊 + 一行摘要 + `running` + 黄点 |
-| `tool_result` | `name`, `text` | 填进对应工具卡：summary 换成耗时/状态点，展开后是 arguments / result 两块 `<pre>`（可滚动，长输出不挤扁） |
+| `chat` | `chat` | 这轮落在哪个会话（新会话时用于同步 id） |
+| `chats` | `chats` | 会话列表变更，刷新侧边栏 |
+| `assistant` | `text` | 左侧气泡，极简 markdown 渲染 |
+| `tool_call` | `name`, `args` | 生成一张工具卡（`<details>`），状态 `running` |
+| `tool_result` | `name`, `text` | 填进对应的工具卡，换成耗时/状态点，展开看 arguments / result |
 | `error` | `text` | 红色错误气泡 |
 
-工具卡默认折叠、单行 38px 高；一个 turn 里有多张卡时底部有「展开全部工具调用 (n)」按钮。
-工具结果不再以纯文本气泡输出，而是收进卡片里的 `<pre>`（等宽、带边框、最大高度 320px）。
+`/api/history` 返回的每个 turn 带 `steps`（同样的这些事件），所以刷新页面能把上一轮
+（含工具调用）完整重放出来。工具结果只进卡片里的 `<pre>`，不会作为正文气泡输出。
 
-`/api/history` 返回的每个 turn 带 `steps`（同样的四种事件），所以刷新页面能把上一轮
-（含工具调用）完整重放出来。
-
-## 启动
+## 启动 / 热更新
 
 ```js
 const { server, url } = await (await load('/app/server.ts')).start(3456);
 await reload('/app/routes.ts');   // 换路由，不用重启
-await reload('/app/agent.ts');    // 换对话循环，不用重启
+await reload('/app/page.ts');     // 换页面，刷新浏览器即可
 ```
 
-**端口**：默认 3456。若被占用，`start()` 会自动顺延到后续空闲端口（实际端口见返回的 `url`）。
 当前实例：`http://127.0.0.1:3456`。
 
 ## 注意
 
-- 相对导入要带扩展名，且用 `./routes.ts` / `../agent/tools.ts`，不要写 `/app/x.ts`（裸 `/` 会被当成宿主绝对路径，ENOENT）。
+- 相对导入要带扩展名，且用 `./routes.ts` / `../agent/tools.ts`，不要写 `/app/x.ts`
+  （裸 `/` 会被当成宿主绝对路径，ENOENT）。
 - `reload(x)` 只重建 x 及其**依赖者**，不会向下重建 x 导入的模块。
 - 嵌在模板字符串里的页面脚本，`\n` 必须写成 `\\n`（NDJSON 按行切分依赖它）。
+- 不要在 `run()` 里通过 HTTP 调用 `/api/chat` 或 `/api/reset`（会重入 / 清空当前上下文）。
+
+## 同工作区的其他应用
+
+`/apps/markdown-notes` 是一个自带页面的 markdown 笔记应用（`index.ts` 的 `ensure(3457)`
+在本运行时里起独立端口，`routes.ts` 提供 `GET /api/notes`、`POST /api/notes`、
+`GET|DELETE /api/notes/<id>`），可以当作「在这里再长出一个应用」的参考。

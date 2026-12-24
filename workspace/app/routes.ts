@@ -21,12 +21,14 @@
  *   POST /api/chat            {"message","chat"} -> NDJSON 事件流
  *   POST /api/reset           清空当前会话
  *   GET  /api/health, /api/stats
+ *   POST /api/save            立刻落盘会话历史（平时是防抖自动落）
  *
  * 导出契约：handle(req, res) -> Promise<void>
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as pageMod from './page.ts';
 import * as chatsMod from './chats.ts';
+import * as persist from './persist.ts';
 
 const g = globalThis as any;
 
@@ -73,6 +75,9 @@ const busy = { value: false, chat: null as string | null };
 const NOW = () => Date.now();
 
 export async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  // 首次请求前从磁盘恢复会话历史（只做一次；失败不抛，沿用内存状态）
+  if (!persist.stats().loaded) await persist.load();
+
   const method = (req.method ?? 'GET').toUpperCase();
   const url = new URL(req.url ?? '/', 'http://localhost');
   const path = url.pathname;
@@ -97,6 +102,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       chats: chatsMod.list().length,
       active: chatsMod.store().active,
       routesLoadedAt: loadStamp.at,
+      persist: persist.stats(),
     });
     return;
   }
@@ -109,6 +115,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       chats: chatsMod.list().length,
       busy: busy.value,
       pid: process.pid,
+      persist: persist.stats(),
     });
     return;
   }
@@ -126,6 +133,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
 
   if (method === 'POST' && path === '/api/chats') {
     const chat = chatsMod.create();
+    persist.markDirty();
     json(res, 200, { chat: { id: chat.id, title: chat.title }, active: chat.id, chats: chatsMod.list() });
     return;
   }
@@ -144,6 +152,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     }
     chatsMod.remove(id);
     dropConv(id);
+    persist.markDirty();
     json(res, 200, { ok: true, active: chatsMod.store().active, chats: chatsMod.list() });
     return;
   }
@@ -158,7 +167,14 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     }
     c.title = String(body?.title ?? '').trim().slice(0, 60) || c.title;
     c.updatedAt = NOW();
+    persist.markDirty();
     json(res, 200, { ok: true, chat: { id: c.id, title: c.title }, chats: chatsMod.list() });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/save') {
+    await persist.saveNow();
+    json(res, 200, { ok: true, persist: persist.stats() });
     return;
   }
 
@@ -175,6 +191,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       c.updatedAt = NOW();
     }
     dropConv(id);
+    persist.markDirty(true);
     json(res, 200, { ok: true, chat: id, chats: chatsMod.list() });
     return;
   }
@@ -211,6 +228,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     // 先把 user turn 入历史（页面刷新也能看到自己说过的话）
     chat.turns.push({ role: 'user', content: message, ts: NOW(), steps: [] });
     chatsMod.touch(chat.id, { title: message });
+    persist.markDirty();
     send({ type: 'chats', chats: chatsMod.list(), active: chat.id });
 
     // 把该会话给模型看的上下文交给 /agent/main.ts（它用 state.messages）
@@ -232,9 +250,11 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       // ask 的 state.messages 就是 conv（同一数组），落回去即可
       g.state.conv[chat.id] = { messages: g.state.messages ?? conv };
       chat.updatedAt = NOW();
+      persist.markDirty();
       send({ type: 'chats', chats: chatsMod.list(), active: chat.id });
     } catch (error) {
       send({ type: 'error', text: String((error as Error)?.message ?? error) });
+      persist.markDirty();
     } finally {
       busy.value = false;
       busy.chat = null;

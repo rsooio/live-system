@@ -1,4 +1,4 @@
-# live-model
+# live-system
 
 一个单进程运行时实验：宿主只提供文件系统、模块加载器（支持 `.ts` 与 `npm:` 包）和 LLM 调用；agent 的实现、agent 交互应用、以及 agent 构建出来的新应用全部通过同一个 `ModuleLoader` 跑在同一个进程里，共享 `globalThis`。
 
