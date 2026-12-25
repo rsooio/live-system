@@ -41,7 +41,9 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
   - **草稿**：输入内容按会话记在内存里，切会话不丢，切回来自动恢复；
   - **排队**：agent 处理中仍然可以继续输入，回车把消息排到黄色的「排队」条里
     （带序号，可 `×` 移除），当前这轮结束后自动发下一条；
-  - 拖文件到输入区会把文件名追加到输入框（方便让 agent 去读）。
+  - **图片附件**：输入框左边的 `＋` 选文件、`Ctrl/⌘+V` 粘贴截图、或把图片拖进来 →
+    上传后缩略图排在输入框上方（右上角 `×` 移除），发送时随消息给模型看（详见下面「图片上传」一节）；
+  - 拖进来的**非图片**文件仍是把文件名追加到输入框（方便让 agent 去读那个路径）。
 - **工具卡**：`tool_call` 与 `tool_result` 配对成一张 `<details>` 卡片。折叠时是 38px 的单行条
   （`▶` + 工具名胶囊 + 一行摘要 + 耗时/状态 + 状态点），展开后是 arguments / result 两块
   `<pre>`（等宽、带边框、可滚动）。一个 turn 有多张卡时底部有「展开全部工具调用 (n)」。
@@ -55,6 +57,7 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
   它不 import routes，而是用 loader 的**稳定命名空间句柄**持有 `/app/routes.ts`，
   所以 `reload('/app/routes.ts')` 之后下一条请求就用新导出——**server 不重启、端口不掉**。
 - `routes.ts` — 路由表 + 请求处理，导出 `handle(req, res)`（见下方接口表）。
+- `agent/images.ts` — 上传图片的落盘/读取 + `expandForApi()`（紧凑 `image_ref` → `image_url` 数据块）。
 - `page.ts` — 页面本身，导出 `STYLE` / `SCRIPT` / `page()`。单文件内联 HTML/CSS/JS，
   亮色主题；`SCRIPT` 里是会话列表、NDJSON 流式渲染、工具卡与工具条。
 - `chats.ts` — 多会话仓库，存 `state.chats = { order, items, active }`；首次启动会把旧的
@@ -127,12 +130,39 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 > **`/cd`（`GET /api/dirs`）不做模糊搜索** —— 它还是 ls 语义：目录存在就列它，
 > 不存在就退到父目录做**名字前缀过滤**（`/cd ap` → `app`、`apps`）。
 
+## 图片上传（视觉对话）
+
+输入区可以**贴图**：点输入框左边的 `＋` 选文件、`Ctrl/⌘+V` 粘贴截图、或把图片拖进来。
+上传后的缩略图排在输入框上方（每张右上角 `×` 可移除），发送时随消息一起给模型 ——
+模型（`deepseek-flash`）真的能看见图片内容。只发图片不打字也可以。
+
+- **上传**：`POST /api/upload?name=x.png`，body 是图片原始字节（前端直接 `body: file`）。
+  格式一律**按内容**（魔数）判断，不信文件名/声明的 content-type；支持 JPEG / PNG / GIF / WebP，
+  单张 ≤ 32 MiB、一轮 ≤ 8 张。
+- **落盘**：`$HOME/.agent-chat/uploads/<id>`（`id = u<base36 时间><随机>.<ext>`，自带扩展名，
+  所以不需要额外的元数据表）。`GET /api/upload/<id>` 原样读回来，页面 `<img src>` 用它；
+  `id` 只允许 `[A-Za-z0-9._-]`，路径穿越直接 404。
+- **历史**：user turn 多一个 `images: [{id,name,mime,size}]` 字段（`/api/history` 原样带出），
+  页面重放时显示缩略图 + 点开看原图。
+- **给模型的是紧凑引用**：`state.messages` / `chats.json` 里存 `{type:'image_ref', id}`，
+  每次调模型前由 `/agent/images.ts` 的 `expandForApi()` 换成
+  `{type:'image_url', image_url:{url:'data:<mime>;base64,…'}}` ——
+  所以落盘的上下文不会被 base64 撑爆，而多轮追问还能再看那张图（现读现编码，带内存缓存）。
+- 用户消息末尾还会附一句「附件图片已存到本地：name -> /path」，agent 需要时能用 `run` 里的
+  `fs` 去处理这些文件。
+- **agent 也能主动看图**：新增工具 `view_image(path)`（JPEG/PNG/GIF/WebP，≤32 MiB）——
+  图片本体作为 tool 消息的内容块附上（`chats.json` 里同样只留 `image_ref`）。
+  图片按 token 计费（每张上限约 1024 token），系统提示里写了「不看就别看」。
+- 拖进来的**非图片**文件还是老行为：把文件名填进输入框（方便让 agent 去读那个路径）。
+
 ## HTTP 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 聊天页面 |
-| POST | `/api/chat` | `{"message","chat"}` → NDJSON 事件流（见下节） |
+| POST | `/api/chat` | `{"message","chat","images":["<上传 id>"…]}` → NDJSON 事件流（见下节） |
+| POST | `/api/upload?name=x.png` | 上传图片：body 就是图片原始字节 → `{ok, image:{id,name,mime,size}}` |
+| GET | `/api/upload/<id>` | 取回图片（页面 `<img src>`，长缓存） |
 | GET | `/api/chats` | `{active, chats: [{id,title,updatedAt,turns,preview}], busy, busyChat}` |
 | POST | `/api/chats` | 新建会话，返回 `{chat, active, chats}` |
 | POST | `/api/chats/delete` | `{"id"}` |

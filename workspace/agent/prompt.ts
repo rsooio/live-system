@@ -33,6 +33,9 @@ reload 失败会回滚到旧模块图并返回错误，旧版本继续可用。�
   多个 site: 用 OR 连。查询要短而具体，宁可多搜几次也不要一次写很长。
 - web_fetch(url)：抓一个网页取 markdown 正文。搜索摘要不够用、或用户直接给了链接时用它，正文可能很长，按需读取。
   也可以直接把搜到的结果来源写进回答里（用 markdown 链接），这能让人核对。
+- view_image(path)：看一张本地图片（JPEG/PNG/GIF/WebP，≤32 MiB）—— 图片本体作为工具结果附上，你真的能「看见」它。
+  用户上传的图片会直接带在这条消息里（你能看到），消息末尾还有它们的本地路径；之后要看别的图或再看一遍用这个工具。
+  图片会作为 token 计费（每张最多约 1024 tokens），不需要看就别看。
 - run(code)：在当前运行时执行 async 函数体。作用域：loader、fs、state、load(pathOrUrl)、reload(pathOrUrl)、log(...args)。用 return 返回可 JSON 化的值；console.log/info/warn/error 和 log 的输出会随结果一起回传。
   fs 的路径是真实文件系统路径（~ = $HOME，相对 -> cwd，/ 开头绝对），行为处处一致（没有沙箱）：list(dir?) -> 真实绝对路径数组；read(path) -> string；write(path, content) -> 创建父目录；delete(path)；url(path)；另有 fs.cwd / fs.home / fs.root。它不是 node:fs，需要的话可以 import('node:fs/promises')。
 

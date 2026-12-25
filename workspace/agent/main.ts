@@ -1,6 +1,7 @@
 import { getSystemPrompt } from './prompt.ts';
 import { tools, invoke } from './tools.ts';
 import { complete, flattenServerCalls, messageCitations, isPeakNow, usageCost } from './llm.ts';
+import { expandForApi, toolImageContent, imageRefBlock, pathOfId } from './images.ts';
 
 export interface ChatMessage {
   role: string;
@@ -181,6 +182,37 @@ function migrateCost(o: any, peak: boolean) {
  * 「注入当前轮」—— 不新建对话，而是在下一个 step 之前塞进上下文。
  * key 是 ask 的轮次 id；只有正在跑的那一轮会被投递。
  */
+/** 用户这一轮附带的图片（来自 /api/chat 的 images）。 */
+export interface AskImage {
+  id?: string;
+  name?: string;
+  mime?: string;
+  size?: number;
+}
+
+/**
+ * 本轮 user 消息：
+ *   没有图 -> 纯字符串 content（和以前一样）
+ *   有图   -> 内容块数组：text + 每张图一个紧凑的 image_ref（调模型前才展开成 base64）
+ * 另外把图片的本地路径也告诉模型 —— 需要时它可以用 run 里的 fs 去处理这个文件。
+ */
+function userMessageFor(input: string, images?: AskImage[]): ChatMessage {
+  const list = (Array.isArray(images) ? images : []).filter((i) => i && (i.id || (i as any).path));
+  const text = String(input ?? '');
+  if (!list.length) return { role: 'user', content: text };
+  const blocks: any[] = [{ type: 'text', text: text.trim() ? text : '（用户只发了图片，没有文字）' }];
+  const where: string[] = [];
+  for (const img of list) {
+    blocks.push(imageRefBlock({ id: img.id, path: (img as any).path, name: img.name }));
+    const p = img.id ? pathOfId(img.id) : String((img as any).path ?? '');
+    if (p) where.push((img.name ? img.name + ' -> ' : '') + p);
+  }
+  if (where.length) {
+    blocks.push({ type: 'text', text: '（附件图片已存到本地：' + where.join('；') + '。需要处理/复制/查看这些文件时用 run 里的 fs。）' });
+  }
+  return { role: 'user', content: blocks as any };
+}
+
 const injectMailbox: { box: string[]; id: string } = { box: [], id: '' };
 
 /** /api/inject 调用：把一条用户消息排进当前轮。没有在跑就返回 false。 */
@@ -204,7 +236,10 @@ export function canInject(): boolean {
  * ask(input, { onEvent })         -> ChatTurn      （/api/chat 用：边跑边推事件）
  * ask(input, { onEvent, turn })    -> 把事件也记进已有的 turn
  */
-export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatTurn; chatId?: string } = {}): Promise<any> {
+export async function ask(
+  input: string,
+  opts: { onEvent?: OnEvent; turn?: ChatTurn; chatId?: string; images?: AskImage[] } = {},
+): Promise<any> {
   const { state } = globalThis as any;
 
   // 卡死自愈：上一轮如果因为上游 hang 住/异常而留下 asking=true，
@@ -261,7 +296,8 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
     if (history[0]?.role === 'system') history[0] = system;
     else history.unshift(system);
 
-    history.push({ role: 'user', content: input });
+    // 带图的消息用内容块（紧凑 image_ref；真正 base64 在调模型前由 expandForApi 展开）
+    history.push(userMessageFor(input, opts.images));
 
     for (;;) {
       let message: ChatMessage;
@@ -278,7 +314,9 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
       }
       try {
         const mode = searchMode();
-        const out = await complete(history, toolsForMode(mode), {
+        // 历史里存的是紧凑的 image_ref，这里才换成 data URL（不改 state.messages）
+        const apiMessages = await expandForApi(history);
+        const out = await complete(apiMessages, toolsForMode(mode), {
           mode: mode === 'server' ? 'server' : 'plain',
           timeoutMs: LLM_TIMEOUT_MS,
           signal: abortAc.signal,
@@ -342,7 +380,9 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
           console.error(`  <- ${result}`);
         }
         emit({ type: 'tool_result', name, text: result });
-        history.push({ role: 'tool', tool_call_id: call?.id, content: result });
+        // view_image：图片本体作为内容块附在 tool 消息里（历史里仍是紧凑 image_ref）
+        const toolContent: any = name === 'view_image' ? await toolImageContent(result) : result;
+        history.push({ role: 'tool', tool_call_id: call?.id, content: toolContent });
       }
       if (ctrl.aborted) break;
     }

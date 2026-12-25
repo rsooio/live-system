@@ -27,6 +27,11 @@
  *   POST /api/settings        改配置（{settings:{...}} 或直接 {...}）
  *   POST /api/settings/reset  恢复默认配置
  *
+ * 图片上传（视觉对话）：
+ *   POST /api/upload?name=x.png   body = 图片原始字节 -> { ok, image:{id,name,mime,size} }
+ *   GET  /api/upload/<id>         取回图片（页面 <img src>，长缓存）
+ *   POST /api/chat 的 body 可带 images:[id...] —— 用户这一轮的附件（最多 8 张）
+ *
  * 导出契约：handle(req, res) -> Promise<void>
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -36,6 +41,7 @@ import * as os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Fzf, extendedMatch } from 'npm:fzf@0.5.2';
 import { PRICE, CURRENCY, isPeakNow } from '../agent/llm.ts';
+import * as imagesMod from '../agent/images.ts';
 
 /** 工作区根目录（/api/files 列文件用）。 */
 const ROOT = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), '..');
@@ -382,6 +388,19 @@ async function readJson(req: IncomingMessage): Promise<any> {
   }
 }
 
+/** 读原始 body（上传图片用）：返回 Buffer，超过 limit 直接抛。 */
+async function readRawBody(req: IncomingMessage, limit = imagesMod.MAX_IMAGE_BYTES + 1024): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    const b = c as Buffer;
+    size += b.length;
+    if (size > limit) throw new Error('body too large (max ' + Math.round(limit / 1048576) + ' MiB)');
+    chunks.push(b);
+  }
+  return Buffer.concat(chunks);
+}
+
 /** 页面设置：状态存在 state.settings，随 persist 一起落盘。 */
 const SETTINGS_DEFAULTS = {
   sendOnEnter: true,      // Enter 发送（false = Ctrl/Cmd+Enter 发送）
@@ -440,8 +459,12 @@ const json = (res: ServerResponse, status: number, body: unknown) => {
   res.end(JSON.stringify(body));
 };
 
-/** 同一个进程同时只允许一个 ask 在跑（页面也会禁用发送按钮）。 */
-const busy = { value: false, chat: null as string | null };
+/**
+ * 同一个进程同时只允许一个 ask 在跑（页面也会禁用发送按钮）。
+ * 放 globalThis 上：reload('/app/routes.ts') 会重建模块级变量，以前 reload 完 busy 变回 false，
+ * 正在跑的那一轮和新来的一轮就会并发冲进 ask（还共用同一个状态）。
+ */
+const busy: { value: boolean; chat: string | null } = ((globalThis as any).appBusy ??= { value: false, chat: null });
 
 const NOW = () => Date.now();
 
@@ -554,6 +577,58 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
   if (method === 'GET' && (path === '/' || /^\/chat\/[A-Za-z0-9_-]+\/?$/.test(path))) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(pageMod.page(base));
+    return;
+  }
+
+  // 上传图片：body 就是图片原始字节（前端直接 body: file），?name= 只用于展示
+  if (method === 'POST' && path === '/api/upload') {
+    const name = String(url.searchParams.get('name') || 'image').slice(0, 160);
+    const ctype = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (ctype && !ctype.startsWith('image/') && ctype !== 'application/octet-stream') {
+      json(res, 415, { error: '只支持上传图片（content-type: image/*）', got: ctype });
+      return;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await readRawBody(req);
+    } catch (e) {
+      json(res, 413, { error: String((e as Error)?.message ?? e) });
+      return;
+    }
+    if (!bytes.length) {
+      json(res, 400, { error: 'empty body' });
+      return;
+    }
+    // 格式一律按内容判断（不信文件名 / 声明的 content-type）
+    const mime = imagesMod.sniffImageMime(bytes);
+    if (!mime) {
+      json(res, 415, { error: '不是支持的图片格式（JPEG / PNG / GIF / WebP）' });
+      return;
+    }
+    if (bytes.length > imagesMod.MAX_IMAGE_BYTES) {
+      json(res, 413, { error: '图片太大（上限 32 MiB）' });
+      return;
+    }
+    const image = await imagesMod.saveImage(bytes, { name });
+    json(res, 200, { ok: true, image: { id: image.id, name: image.name, mime: image.mime, size: image.size } });
+    return;
+  }
+
+  // 取回上传的图片（页面里的 <img src="/api/upload/<id>">）
+  if (method === 'GET' && path.startsWith('/api/upload/')) {
+    const id = decodeURIComponent(path.slice('/api/upload/'.length));
+    const got = await imagesMod.readImage(id);
+    if (!got) {
+      json(res, 404, { error: 'image not found', id });
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': got.mime,
+      'content-length': String(got.bytes.length),
+      'cache-control': 'private, max-age=31536000, immutable',
+      'content-disposition': 'inline; filename="' + id.replace(/[^A-Za-z0-9._-]/g, '_') + '"',
+    });
+    res.end(got.bytes);
     return;
   }
 
@@ -847,7 +922,16 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
   if (method === 'POST' && path === '/api/chat') {
     const body = await readJson(req);
     const message = String(body?.message ?? '').trim();
-    if (!message) {
+    // 这一轮附带的图片：只认真正存在 uploads 目录里的 id（最多 8 张）
+    const images: Array<{ id: string; name: string; mime: string; size: number }> = [];
+    for (const it of (Array.isArray(body?.images) ? body.images : []).slice(0, 8)) {
+      const id = typeof it === 'string' ? it : String(it?.id ?? '');
+      const meta = await imagesMod.metaOf(id);
+      if (!meta) continue;
+      const name = typeof it === 'object' && it?.name ? imagesMod.cleanName(it.name, id) : id;
+      images.push({ id: meta.id, name, mime: meta.mime, size: meta.size });
+    }
+    if (!message && !images.length) {
       json(res, 400, { error: 'empty message' });
       return;
     }
@@ -855,7 +939,6 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       json(res, 409, { error: 'agent is busy，上一个请求还在处理中' });
       return;
     }
-
     // 目标会话：指定且存在就用它，否则用 active（没有会话就新建一个）
     let chat = body?.chat && chatsMod.alive(String(body.chat)) ? chatsMod.get(String(body.chat)) : chatsMod.get(chatsMod.store().active);
     if (!chat) chat = chatsMod.create();
@@ -874,8 +957,14 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     send({ type: 'chat', chat: chat.id });
 
     // 先把 user turn 入历史（页面刷新也能看到自己说过的话）
-    chat.turns.push({ role: 'user', content: message, ts: NOW(), steps: [] });
-    chatsMod.touch(chat.id, { title: message });
+    chat.turns.push({
+      role: 'user',
+      content: message,
+      ts: NOW(),
+      steps: [],
+      ...(images.length ? { images: images.map((i) => ({ id: i.id, name: i.name, mime: i.mime, size: i.size })) } : {}),
+    });
+    chatsMod.touch(chat.id, { title: message || ('图片：' + (images[0]?.name ?? 'image')) });
     persist.markDirty();
     send({ type: 'chats', chats: chatsMod.list(), active: chat.id });
 
@@ -895,7 +984,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     try {
       const main = await mainHandle();
       // ask 边跑边把事件推给 send，跑完返回 turn（含 steps），放进历史供刷新后重放
-      const turn = await main.ask(message, { onEvent: send, chatId: chat.id });
+      const turn = await main.ask(message, { onEvent: send, chatId: chat.id, images });
       if (turn && typeof turn === 'object') chat.turns.push(turn);
       else chat.turns.push({ role: 'assistant', content: String(turn ?? ''), ts: NOW(), steps: [] });
       // ask 的 state.messages 就是 conv（同一数组），落回去即可

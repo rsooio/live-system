@@ -4,6 +4,7 @@ import * as nodePath from 'node:path';
 import * as nodeOs from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { webSearch, webFetch, formatHits, toSources } from './search.ts';
+import { sniffImageMime, MAX_IMAGE_BYTES } from './images.ts';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as FunctionConstructor;
 const MAX_TOOL_OUTPUT = 12000;
@@ -72,6 +73,25 @@ export const tools = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'view_image',
+      description:
+        'Look at an image file on disk (JPEG / PNG / GIF / WebP, max 32 MiB). ' +
+        'The picture itself is attached to the tool result, so you can actually SEE it: ' +
+        'use it to read screenshots, charts, UI mockups, or a photo the user uploaded. ' +
+        'Users can also attach images to a message directly (those arrive already attached).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'image file path (same rules as run fs: ~ = $HOME, relative to cwd, or absolute)' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+    },
+  },
 ];
 
 const paint = (text: string, code: string) => (process.stdout.isTTY ? `\x1b[${code}m${text}\x1b[0m` : text);
@@ -105,6 +125,7 @@ function summarizeCall(name: string, args: Record<string, any>): string {
     return '"' + String(args.query ?? '').replace(/\s+/g, ' ').slice(0, 120) + '"' + extra;
   }
   if (name === 'web_fetch') return String(args.url ?? '').slice(0, 140);
+  if (name === 'view_image') return String(args.path ?? '').slice(0, 140);
   return '';
 }
 
@@ -288,6 +309,24 @@ export async function invoke(name: string, rawArgs: string): Promise<string> {
         output =
           'URL: ' + page.url + '\nTITLE: ' + (page.title || '(无标题)') + '\n\n' +
           (body.length > MAX_TOOL_OUTPUT ? body.slice(0, MAX_TOOL_OUTPUT) + '\n... (正文过长，已截断)' : body || '(页面没有可提取的正文)');
+        break;
+      }
+      case 'view_image': {
+        const abs = resolvePath(String(args.path ?? ''));
+        const st = await nodeFs.stat(abs).catch(() => null);
+        if (!st || !st.isFile()) return `Error: 图片不存在: ${abs}`;
+        if (st.size > MAX_IMAGE_BYTES) return `Error: 图片太大（${st.size} bytes，上限 32 MiB）: ${abs}`;
+        const buf = await nodeFs.readFile(abs);
+        const mime = sniffImageMime(buf);
+        if (!mime) return `Error: 不是支持的图片格式（JPEG / PNG / GIF / WebP）: ${abs}`;
+        output = JSON.stringify({
+          ok: true,
+          path: abs,
+          name: nodePath.basename(abs),
+          mime,
+          size: st.size,
+          note: '图片本体已附在这条工具结果里，你直接能看到它。',
+        });
         break;
       }
       default:

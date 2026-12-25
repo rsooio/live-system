@@ -111,8 +111,10 @@ export function messageCitations(message: any): Array<{ url: string; title: stri
  * 只用于显示成本量级，不要当账单依据。
  */
 export function estimateTokens(text: unknown): number {
-  const s = typeof text === 'string' ? text : JSON.stringify(text ?? '');
+  let s = typeof text === 'string' ? text : JSON.stringify(text ?? '');
   if (!s) return 0;
+  // 内联图片的 base64 不算文本 token（真的用量看 API 返回的 usage，这里只是兜底估算）
+  s = s.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, 'data:image');
   let cjk = 0;
   for (const ch of s) if (ch.charCodeAt(0) > 0x2e80) cjk++;
   const rest = s.length - cjk;

@@ -133,12 +133,33 @@ export const STYLE = `
   /* 无 border-top：靠留白和卡片阴影分隔，像 chatgpt.com 底部那样 */
   #composer{position:relative;background:#fff;padding:10px 18px 10px}
   /* 主卡片：大圆角 26px + 极浅描边 + 柔和阴影，聚焦时换成中性灰描边（不用蓝色） */
-  #form{display:flex;align-items:flex-end;gap:8px;max-width:min(900px,100%);margin:0 auto;
+  #form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;max-width:min(900px,100%);margin:0 auto;
         background:#fff;border:1px solid #e5e5e5;border-radius:26px;padding:8px 8px 8px 6px;
         box-shadow:0 2px 6px #0d0d0d0d,0 1px 2px #0d0d0d08;
         transition:border-color .15s,box-shadow .15s}
   #form:focus-within{border-color:#c9c9c9;box-shadow:0 2px 10px #0d0d0d14,0 0 0 3px #0d0d0d0a}
   #form.drag{border-color:#0d0d0d;background:#fafafa}
+  /* ---------- 图片附件（上传 / 粘贴 / 拖入） ---------- */
+  #attaches{flex:0 0 100%;display:flex;flex-wrap:wrap;gap:8px;padding:2px 6px 6px}
+  #attaches:empty{display:none}
+  #attaches .att{position:relative;width:64px;height:64px;border-radius:12px;overflow:hidden;
+                 border:1px solid #e5e5e5;background:#f6f8fa}
+  #attaches .att img{width:100%;height:100%;object-fit:cover;display:block}
+  #attaches .att.up img{opacity:.4}
+  #attaches .att.bad{border-color:#ffcecb;background:#ffebe9}
+  #attaches .att .attx{position:absolute;top:3px;right:3px;width:18px;height:18px;padding:0;border:0;
+                       border-radius:50%;background:#0d0d0dcc;color:#fff;font:12px/1 inherit;cursor:pointer;
+                       display:grid;place-items:center}
+  #attaches .att .attx:hover{background:#0d0d0d}
+  #attach{flex:0 0 auto;width:32px;height:32px;margin:0 0 6px 2px;border-radius:50%;
+          border:1px solid #e5e5e5;background:#fff;color:#5d5d5d;font:17px/1 inherit;cursor:pointer}
+  #attach:hover{background:#f4f4f4;color:#0d0d0d;border-color:#d9d9d9}
+  #attach.on{border-color:#0d0d0d;color:#0d0d0d}
+  /* 用户气泡里的图片 */
+  .user .uthumbs{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;margin-bottom:6px}
+  .user .uthumbs:last-child{margin-bottom:0}
+  .user .uthumbs a{display:block;line-height:0;cursor:zoom-in}
+  .user .uthumbs img{max-width:180px;max-height:180px;border-radius:10px;display:block}
   /* 输入区：16px 正文，行高 1.5，与卡片内边距配合出 56px 的「一行草稿」高度 */
   textarea{flex:1;resize:none;min-height:44px;max-height:220px;height:44px;background:transparent;color:#0d0d0d;
            border:0;padding:11px 6px 11px 12px;font:16px/1.5 inherit;overflow-y:auto;display:block}
@@ -603,11 +624,118 @@ async function refreshChatList(){
 function paintTurns(turns){
   log.innerHTML = '';
   for (const t of turns || []) {
-    if (t.role === 'user') { addMessage('user', t.content); continue; }
+    if (t.role === 'user') { addUserTurn(t); continue; }
     paintTurn(t);
   }
   scroll();
 }
+
+/* ---------- 图片附件：上传 / 粘贴 / 拖入（后端 POST /api/upload，GET /api/upload/<id>） ---------- */
+const attachBtn = document.getElementById('attach');
+const fileInput = document.getElementById('file');
+const attachesBox = document.getElementById('attaches');
+let attaches = [];              // [{key,name,size,mime,id,preview,uploading,error}]
+let attachSeq = 0;
+
+function imageUrl(id){ return API + '/api/upload/' + encodeURIComponent(id); }
+function fmtBytes(n){
+  n = Number(n) || 0;
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + 'MB';
+  return Math.max(1, Math.round(n / 1024)) + 'KB';
+}
+function renderAttaches(){
+  if (!attachesBox) return;
+  attachesBox.innerHTML = '';
+  for (let i = 0; i < attaches.length; i++) {
+    const a = attaches[i];
+    const box = document.createElement('div');
+    box.className = 'att' + (a.uploading ? ' up' : '') + (a.error ? ' bad' : '');
+    const img = document.createElement('img');
+    img.src = (a.id && !a.error) ? imageUrl(a.id) : (a.preview || '');
+    img.alt = a.name || 'image';
+    img.title = (a.name || 'image') + (a.size ? ' · ' + fmtBytes(a.size) : '') + (a.error ? ' · ' + a.error : '') + (a.uploading ? ' · 上传中…' : '');
+    box.appendChild(img);
+    const x = document.createElement('button');
+    x.type = 'button'; x.className = 'attx'; x.textContent = '×'; x.title = '移除这张图';
+    x.addEventListener('click', () => { attaches.splice(i, 1); renderAttaches(); updateCount(); });
+    box.appendChild(x);
+    attachesBox.appendChild(box);
+  }
+  if (attachBtn) attachBtn.classList.toggle('on', attaches.length > 0);
+}
+function clearAttaches(){ attaches = []; renderAttaches(); updateCount(); }
+/** 已就绪的附件 -> [{id,name,mime,size}]（还在上传的跳过）。 */
+function readyAttaches(){
+  const out = [];
+  for (const a of attaches) if (a.id && !a.error) out.push({ id: a.id, name: a.name, mime: a.mime, size: a.size });
+  return out;
+}
+function restoreAttaches(list){
+  for (const it of list || []) {
+    attaches.push({ key: 'a' + (++attachSeq), name: it.name || 'image', size: it.size || 0,
+                    mime: it.mime || '', id: it.id, preview: '', uploading: false, error: '' });
+  }
+  renderAttaches(); updateCount();
+}
+async function uploadOne(file){
+  const ext = (String(file.type || '').split('/')[1] || 'png');
+  const a = { key: 'a' + (++attachSeq), name: file.name || ('粘贴的图片.' + ext), size: file.size || 0,
+              mime: file.type || '', id: '', preview: '', uploading: true, error: '' };
+  try { a.preview = URL.createObjectURL(file); } catch (e) { a.preview = ''; }
+  attaches.push(a); renderAttaches(); updateCount();
+  try {
+    const res = await fetch(API + '/api/upload?name=' + encodeURIComponent(a.name), {
+      method: 'POST',
+      headers: { 'content-type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    a.id = d.image.id; a.mime = d.image.mime; a.size = d.image.size;
+    if (d.image.name) a.name = d.image.name;
+    a.uploading = false;
+  } catch (e) {
+    a.uploading = false; a.error = String(e && e.message ? e.message : e);
+    sysNote('图片上传失败：' + a.error);
+  }
+  renderAttaches(); updateCount();
+}
+function addImageFiles(files){
+  const list = Array.from(files || []);
+  for (const f of list) uploadOne(f);
+  return list.length;
+}
+/** 一个 user 气泡：文字 + 缩略图（刚发出去的和历史重放共用）。 */
+function userNode(text, images){
+  const imgs = (images || []).filter(Boolean);
+  const node = el('user', text && String(text).trim() ? String(text) : '');
+  if (!imgs.length) return node;
+  const row = document.createElement('div'); row.className = 'uthumbs';
+  for (const im of imgs) {
+    if (!im || !im.id) continue;
+    const a = document.createElement('a');
+    a.href = imageUrl(im.id); a.target = '_blank'; a.rel = 'noopener';
+    a.title = im.name ? (im.name + ' · 点击看原图') : '点击看原图';
+    const img = document.createElement('img');
+    img.src = imageUrl(im.id); img.alt = im.name || 'image'; img.loading = 'lazy';
+    a.appendChild(img); row.appendChild(a);
+  }
+  node.insertBefore(row, node.firstChild);
+  return node;
+}
+function addUserTurn(t){ const n = userNode(t.content, t.images); log.appendChild(n); scroll(); return n; }
+
+/* 队列条目：老版本存的是纯字符串，统一成 {text, images} */
+function normalizeQueueItem(it){
+  if (it && typeof it === 'object') return { text: String(it.text || ''), images: Array.isArray(it.images) ? it.images : [] };
+  return { text: String(it == null ? '' : it), images: [] };
+}
+function qTextOf(it){
+  const o = normalizeQueueItem(it);
+  const n = o.images.length;
+  return o.text + (n ? (o.text ? ' ' : '') + '[图片 x' + n + ']' : '');
+}
+
 
 async function refreshHistory(keep){
   try {
@@ -676,10 +804,11 @@ async function newChat(){
 }
 
 /* ---------- 发送 ---------- */
-async function sendMessage(text){
-  if (busy || !text.trim()) return;
+async function sendMessage(text, images){
+  const imgs = (images || []).filter(Boolean);
+  if (busy || (!String(text || '').trim() && !imgs.length)) return;
   setBusy(true);
-  addMessage('user', text);
+  { const n = userNode(text, imgs); log.appendChild(n); scroll(); }
   const turnBox = document.createElement('div'); turnBox.className = 'turn';
   log.appendChild(turnBox); scroll();
   let liveCard = null;
@@ -690,7 +819,7 @@ async function sendMessage(text){
     const res = await fetch(API + '/api/chat', {
       method: 'POST',
       headers: {'content-type': 'application/json'},
-      body: JSON.stringify({ message: text, chat: activeId }),
+      body: JSON.stringify({ message: text, chat: activeId, images: imgs.map(i => ({ id: i.id, name: i.name })) }),
       signal: liveAbort.signal,
     });
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + (await res.text()));
@@ -800,7 +929,7 @@ function saveQueueToStore(){
 function loadQueueFromStore(){
   try {
     const all = queueStore();
-    queue = (all[activeId || '_'] || []).slice();
+    queue = (all[activeId || '_'] || []).map(normalizeQueueItem);
   } catch (e) { queue = []; }
   renderQueue();
 }
@@ -817,7 +946,7 @@ function updateCount(){
   countEl.style.display = CFG.showCount ? '' : 'none';
   countEl.textContent = CFG.showCount && n ? (n + ' / ' + CFG.maxChars) : '';
   countEl.className = n > CFG.maxChars ? 'warn' : '';
-  send.disabled = busy || !input.value.trim();
+  send.disabled = busy || (!input.value.trim() && !attaches.length);
   send.title = busy ? '正在处理中…'
     : (n > CFG.maxChars ? '内容过长'
     : (CFG.sendOnEnter ? '发送 (Enter)' : '发送 (Ctrl/⌘+Enter)'));
@@ -1151,7 +1280,8 @@ function renderMeta(){
 function renderQueue(){
   queuedBox.innerHTML = '';
   if (typeof renderMeta === 'function') renderMeta();
-  queue.forEach((text, i) => {
+  queue.forEach((item, i) => {
+    const text = qTextOf(item);
     const row = document.createElement('div'); row.className = 'qi';
     const n = document.createElement('span'); n.textContent = (i + 1) + '.';
     const t = document.createElement('span'); t.className = 'qtxt';
@@ -1160,7 +1290,7 @@ function renderQueue(){
     const nowBtn = document.createElement('button'); nowBtn.type = 'button'; nowBtn.textContent = '立即发送';
     nowBtn.title = '停掉当前这一轮，马上发这条';
     nowBtn.className = 'qnow';
-    nowBtn.addEventListener('click', () => { queue.splice(i, 1); renderQueue(); stopThenSend(text); });
+    nowBtn.addEventListener('click', () => { queue.splice(i, 1); renderQueue(); stopThenSend(item); });
     const del = document.createElement('button'); del.type = 'button'; del.textContent = '×';
     del.title = '移除这条排队消息';
     del.addEventListener('click', () => { queue.splice(i, 1); renderQueue(); });
@@ -1184,7 +1314,7 @@ async function injectNow(text){
     if (!r.ok || !d.ok) {
       // 注入不了（比如正卡在模型调用里）就退化为排队，别把用户的话弄丢
       input.value = had; saveDraft(); autosize(); updateCount();
-      if (CFG.queueWhileBusy) { queue.push(text); renderQueue(); }
+      if (CFG.queueWhileBusy) { queue.push({ text: text, images: [] }); renderQueue(); }
       else sysNote(d.error || '暂时无法注入，稍后再发');
       return;
     }
@@ -1201,10 +1331,11 @@ async function injectNow(text){
 }
 
 /** 停掉当前这一轮然后马上发这条（排队条的「立即发送」）。 */
-async function stopThenSend(text){
-  if (!busy) { sendMessage(text); return; }
+async function stopThenSend(item){
+  const it = normalizeQueueItem(item);
+  if (!busy) { sendMessage(it.text, it.images); return; }
   await stopGeneration();
-  queue.unshift(text);
+  queue.unshift(it);
   renderQueue();
   // sendMessage 的 finally 里会 flushQueue
 }
@@ -1216,9 +1347,9 @@ function restoreDraftIfNeeded(){
 
 function flushQueue(){
   if (busy || queue.length === 0) return;
-  const next = queue.shift();
+  const next = normalizeQueueItem(queue.shift());
   renderQueue();
-  sendMessage(next);
+  sendMessage(next.text, next.images);
 }
 
 /* ---------- 斜杠命令 ---------- */
@@ -1563,8 +1694,10 @@ async function runCommand(cmd, rest){
 function submitInput(pendingMode){
   pendingMode = pendingMode || 'inject';
   const text = input.value;
-  if (!text.trim() || text.length > CFG.maxChars) return;
-  if (maybeCommand()) {
+  const ready = readyAttaches();
+  if (attaches.some(a => a.uploading)) { sysNote('图片还在上传，稍等一下再发'); return; }
+  if ((!text.trim() && !ready.length) || text.length > CFG.maxChars) return;
+  if (!ready.length && maybeCommand()) {
     const m = parseCmd(text);
     const typed = (m && m[1] || '').toLowerCase();
     const hits = COMMANDS.filter(c => c.name.slice(1).indexOf(typed) === 0);
@@ -1581,18 +1714,20 @@ function submitInput(pendingMode){
   drafts.delete(activeId);
   autosize(); updateCount();
   if (busy) {
-    if (CFG.queueWhileBusy) { queue.push(text); renderQueue(); }
-    else sysNote('正在处理中，稍后再发');
+    if (CFG.queueWhileBusy) { queue.push({ text: text, images: ready }); clearAttaches(); renderQueue(); }
+    else { sysNote('正在处理中，稍后再发'); restoreAttaches(ready); }
+    updateCount();
     return;
   }
-  sentHistory.push(text);
+  clearAttaches();
+  if (text.trim()) sentHistory.push(text);
   histIdx = -1;
-  sendMessage(text);
+  sendMessage(text, ready);
 }
 
 function setBusy(b){
   busy = b;
-  send.disabled = b || !input.value.trim();
+  send.disabled = b || (!input.value.trim() && !attaches.length);
   send.classList.toggle('busy', b);
   sendTxt.textContent = b ? '处理中' : '发送';
   send.title = b ? '正在处理中…' : '发送 (Enter)';
@@ -1794,7 +1929,8 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && panelEl.classList.contains('on')) { togglePanel(false); }
 });
 
-/* 拖拽文件到输入区：把路径填进输入框（工作区里的 agent 能直接读） */
+/* 拖拽 / 粘贴 / 选文件：
+   图片 -> 作为附件上传（模型能直接看见）；其它文件 -> 还是把文件名填进输入框 */
 const composer = document.getElementById('composer');
 ['dragover', 'dragenter'].forEach(ev => composer.addEventListener(ev, (e) => {
   if (e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0) {
@@ -1802,14 +1938,47 @@ const composer = document.getElementById('composer');
   }
 }));
 ['dragleave', 'drop'].forEach(ev => composer.addEventListener(ev, () => form.classList.remove('drag')));
+function isImageFile(f){ return f && String(f.type || '').indexOf('image/') === 0; }
 composer.addEventListener('drop', (e) => {
   const files = e.dataTransfer && e.dataTransfer.files;
   if (!files || !files.length) return;
   e.preventDefault();
-  const names = Array.from(files).map(f => f.name).join(' ');
-  input.value = (input.value ? input.value.replace(/\\s*$/, ' ') : '') + names + ' ';
-  autosize(); updateCount(); input.focus();
+  const all = Array.from(files);
+  const imgs = all.filter(isImageFile);
+  const others = all.filter(f => !isImageFile(f));
+  if (imgs.length) addImageFiles(imgs);
+  if (others.length) {
+    const names = others.map(f => f.name).join(' ');
+    input.value = (input.value ? input.value.replace(/\\s*$/, ' ') : '') + names + ' ';
+    autosize(); updateCount();
+  }
+  input.focus();
 });
+/* 粘贴截图：剪贴板里有图片就直接变成附件（文字照常粘贴进输入框） */
+input.addEventListener('paste', (e) => {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  const files = [];
+  for (const it of Array.from(items)) {
+    if (it && it.kind === 'file' && String(it.type || '').indexOf('image/') === 0) {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (!files.length) return;
+  e.preventDefault();
+  addImageFiles(files);
+  input.focus();
+});
+/* 附件按钮 / 文件选择框 */
+if (attachBtn && fileInput) {
+  attachBtn.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => {
+    const fs = fileInput.files;
+    if (fs && fs.length) addImageFiles(fs);
+    fileInput.value = '';
+    input.focus();
+  });
+}
 
 stopBtn.addEventListener('click', () => stopGeneration());
 document.addEventListener('click', (e) => {
@@ -1924,6 +2093,9 @@ export function page(base = ''): string {
     <div id="panel"></div>
     <div id="queued"></div>
     <form id="form">
+      <div id="attaches"></div>
+      <button id="attach" type="button" title="上传图片（Ctrl/⌘+V 粘贴，或直接拖进来）">＋</button>
+      <input id="file" type="file" accept="image/*" multiple hidden>
       <textarea id="input" rows="1" placeholder="问点什么…" autofocus
                 aria-label="消息" spellcheck="false"></textarea>
       <div id="actions">
