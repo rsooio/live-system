@@ -2,6 +2,7 @@ import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { DefsFile, syncDefsFromFile } from './file-defs.ts';
 import { Workspace } from './fs.ts';
 import { LiveNamespace } from './live.ts';
 import { DefStore } from './store.ts';
@@ -10,6 +11,7 @@ const ENDPOINT = 'https://api.deepseek.com/chat/completions';
 
 const workspace = new Workspace(fileURLToPath(new URL('../workspace/', import.meta.url)));
 const dbPath = path.join(workspace.root, 'defs.db');
+const defsPath = path.join(workspace.root, 'defs.ts');
 const seedDefs = fileURLToPath(new URL('../seed/defs.json', import.meta.url));
 
 const apiKey = process.env.DEEPSEEK_API_KEY;
@@ -50,8 +52,9 @@ const host = { workspace, llm };
 Object.assign(globalThis, { state, host });
 
 const store = new DefStore(dbPath);
+const defsFile = new DefsFile(defsPath);
 
-// 首次运行（或 reset 后）：初始化 SQLite，并记录第 1 个历史批次。
+// 首次运行（或 reset 后）：初始化 SQLite 历史库，并记录第 1 个历史批次。
 // 兼容旧版：如果 workspace/defs.json 还在，先把它迁移进 SQLite。
 if (!store.hasData()) {
   const legacy = path.join(workspace.root, 'defs.json');
@@ -65,9 +68,12 @@ if (!store.hasData()) {
 const live = new LiveNamespace(
   { state, host },
   {
-    // 每次 define/apply 成功后写入 SQLite：当前 defs + 历史 + 批次更新时间
-    onApply(snapshot, changes, meta) {
+    // 当前定义以 workspace/defs.ts 为准（文件编辑触发同步不回写文件）；
+    // SQLite 只作历史账本：每次 apply/restore/文件变更记录成一个批次。
+    async onApply(snapshot, changes, meta) {
+      if (!changes.length) return;
       store.applyChanges(changes, { order: Object.keys(snapshot), note: meta?.note });
+      if (meta?.origin !== 'file') await defsFile.write(snapshot);
     },
     history: (name, limit) => store.history(name, limit),
     batches: (limit) => store.batches(limit),
@@ -76,12 +82,47 @@ const live = new LiveNamespace(
 );
 (globalThis as any).live = live;
 
+let stopWatch: (() => void) | null = null;
+
 try {
-  const current = store.load();
-  await live.apply(current, { persist: false });
+  // 单文件是当前定义的源：文件不存在时用 SQLite 当前快照（或 seed）生成。
+  const initial = await defsFile.ensure(store.load());
+  await live.replace(initial, { persist: false });
+
+  let pending = false;
+  let syncing = false;
+  const syncFromFile = async () => {
+    if (syncing) {
+      pending = true;
+      return;
+    }
+    syncing = true;
+    try {
+      do {
+        pending = false;
+        try {
+          const changed = await syncDefsFromFile(defsFile, live);
+          if (!changed) continue;
+          (state as any).defsFile = { path: defsPath, at: Date.now(), error: null };
+          console.log(`[defs] 已应用 ${path.basename(defsPath)} 的变更: ${changed.join(', ')}`);
+        } catch (error) {
+          const message = (error as Error).message;
+          (state as any).defsFile = { path: defsPath, at: Date.now(), error: message };
+          console.error(`[defs] 应用 ${defsPath} 失败（当前定义保持不变）: ${message}`);
+        }
+      } while (pending);
+    } finally {
+      syncing = false;
+    }
+  };
+
+  stopWatch = defsFile.watch(() => {
+    void syncFromFile();
+  });
+  process.on('exit', () => stopWatch?.());
 } catch (error) {
-  console.error(`加载 defs.db 失败: ${(error as Error).message}`);
-  console.error('可运行 npm run reset:defs 删除数据库并从 seed 重建');
+  console.error(`加载 defs 失败: ${(error as Error).message}`);
+  console.error('可运行 npm run reset:defs 删除 defs.db / defs.ts 并从 seed 重建');
   process.exit(1);
 }
 
@@ -103,7 +144,7 @@ if (oneShot) {
   }
 } else {
   console.log(`live namespace playground  model=${model}  workspace=${workspace.root}`);
-  console.log(`defs: ${dbPath}  defs/history/batches 均存 SQLite。Ctrl+D 退出。\n`);
+  console.log(`defs: ${defsPath}（单文件，保存后自动 diff 应用）；历史: ${dbPath}。Ctrl+D 退出。\n`);
   const reader = createLineReader();
   for (;;) {
     const line = await reader.next();

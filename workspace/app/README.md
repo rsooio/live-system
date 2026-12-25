@@ -41,9 +41,12 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
   - **草稿**：输入内容按会话记在内存里，切会话不丢，切回来自动恢复；
   - **排队**：agent 处理中仍然可以继续输入，回车把消息排到黄色的「排队」条里
     （带序号，可 `×` 移除），当前这轮结束后自动发下一条；
-  - **图片附件**：输入框左边的 `＋` 选文件、`Ctrl/⌘+V` 粘贴截图、或把图片拖进来 →
-    上传后缩略图排在输入框上方（右上角 `×` 移除），发送时随消息给模型看（详见下面「图片上传」一节）；
-  - 拖进来的**非图片**文件仍是把文件名追加到输入框（方便让 agent 去读那个路径）。
+  - **附件**：输入框左边的 `＋` 选文件（图片或任意文件）、`Ctrl/⌘+V` 粘贴、或直接拖进来 →
+    图片显示成缩略图、其它文件显示成文件卡片，排在输入框上方（右上角 `×` 移除），
+    发送时随消息给模型看（详见下面「图片上传」/「文件附件」两节）；
+  - 拖进来的**非图片**文件同样变成附件（文件卡片，见下面「文件附件」一节）。
+- **语音输入**：输入框左边的 🎤 点一下开始录音（按钮变红 + 走秒计时、整张输入卡片描红），
+  再点一下结束 → 转写成文字插到光标处（详见下面「语音输入」一节）。
 - **工具卡**：`tool_call` 与 `tool_result` 配对成一张 `<details>` 卡片。折叠时是 38px 的单行条
   （`▶` + 工具名胶囊 + 一行摘要 + 耗时/状态 + 状态点），展开后是 arguments / result 两块
   `<pre>`（等宽、带边框、可滚动）。一个 turn 有多张卡时底部有「展开全部工具调用 (n)」。
@@ -62,6 +65,10 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
   NDJSON 流式渲染、工具卡与工具条。
 - `MAX_IMAGE_BYTES` / `sniffImageMime` / `saveImage` / `readImage` / `expandForApi` … — 上传图片落盘/读取与
   紧凑 `image_ref` → `image_url` 数据块。
+- `MAX_UPLOAD_BYTES` / `FILE_MIME_OF` / `isTextBytes` / `saveUpload` / `readUpload` / `uploadKindOf` /
+  `readTextAttachment` / `userMessageFor` … — 非图片附件的落盘、判定（image/text/binary）、回读与给模型的内联文本。
+- `ASR_URL` / `sniffAudioKind` / `wavInfo` / `asrTranscribe` / `handleAsr` / `readAudioBody` —
+  语音转写（DeepSeek `/v1/tools/asr`）代理与 WAV 头校验。
 - `chats` 相关：`store` / `list` / `get` / `create` / `remove` / `touch` / `historyOf` 等 —
   多会话仓库，存 `state.chats = { order, items, active }`；每个会话给模型看的上下文单独存在
   `state.conv[<chatId>].messages`。
@@ -160,16 +167,60 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 - **agent 也能主动看图**：新增工具 `view_image(path)`（JPEG/PNG/GIF/WebP，≤32 MiB）——
   图片本体作为 tool 消息的内容块附上（`chats.json` 里同样只留 `image_ref`）。
   图片按 token 计费（每张上限约 1024 token），系统提示里写了「不看就别看」。
-- 拖进来的**非图片**文件还是老行为：把文件名填进输入框（方便让 agent 去读那个路径）。
+- 非图片文件同样可以附加，见下一节。
+
+## 文件附件（任意文件）
+
+输入区除了图片，还能附**任何文件**：`＋` 选文件、拖进来、或者粘贴剪贴板里的文件。
+
+- **上传**：还是 `POST /api/upload?name=x.md`（body 是原始字节，content-type 不再限制）。
+  图片按魔数判定（走上面的图片链路），其它文件落盘成 `$HOME/.agent-chat/uploads/f<时间><随机>.<ext>`，
+  上限 32 MiB（`MAX_UPLOAD_BYTES`）。返回 `{ok, file:{id,name,mime,size,kind}}`
+  （`kind` = `image` / `text` / `binary`；图片同时仍带旧的 `image` 字段）。
+- **给模型**：文本类附件（按内容判断：头 8 KiB 没有 NUL 字节）直接**内联进 user 消息**，
+  单个文件最多 `TEXT_INLINE_MAX` = 64 KiB 字符，超了截断并注明完整路径；
+  二进制附件只在消息里给「名字 + mime + 大小 + 本地路径」，让 agent 需要时用 `run` 里的 `fs` 去读。
+  和图片一样，`/api/chat` 的 body 多一个 `files: [{id,name}…]`（≤8 个，只认 uploads 里的 id），
+  turn 里记 `files: [{id,name,mime,size,kind}]`，`/api/history` 原样带出。
+- **界面**：输入框上方的附件区里，图片还是缩略图，其它文件是**文件卡片**（图标 + 文件名 + 大小 + `×`）；
+  发送后气泡里也是一排文件卡片，点一下 `GET /api/upload/<id>?download=1&name=<文件名>` 直接下载
+  （`content-disposition: attachment`，中文名走 `filename*`）。
+- **回读**：`GET /api/upload/<id>` 不再只服务图片 —— 按扩展名给 mime（`FILE_MIME_OF`），
+  文本类补 `charset=utf-8`，加 `?download=1` 变附件下载。
+- `/api/chat` 没有文字只发文件也可以，会话标题取第一个附件的名字（`文件：name`）。
+
+## 语音输入（DeepSeek ASR）
+
+输入框左边的 🎤：点一下开始录音，再点一下结束 —— 浏览器把这段录音编码成 **16 位 PCM 单声道 WAV**，
+`POST /api/asr`，后端转给 DeepSeek 语音识别，返回的文字**插进输入框光标处**（前后按需补空格），
+光标留在末尾、可以继续改再回车发送。设置面板里的「语音转写完自动发送」可以在转写完成后直接发出去。
+
+- **录音**：`AudioContext({sampleRate:16000})` + `ScriptProcessorNode` 收 Float32 采样，
+  停止时自己拼 44 字节 WAV 头（前端 `encodeWav`）；浏览器给的采样率不在接口白名单里时线性插值降到 16 kHz。
+  单次最长 115 秒（接口上限 120）自动结束，< 0.3 秒的废录直接丢弃。
+  麦克风需要安全上下文 —— `localhost` / `127.0.0.1` / `https` 可用。
+- **上游接口**：`POST https://api.deepseek.com/v1/tools/asr`，multipart 的 `file` 字段，
+  支持 16 位 PCM WAV（8000/16000/22050/24000/32000/44100/48000 Hz）或 Ogg Opus，
+  ≤ 8 MiB、≤ 120 秒，语种自动识别（zh / yue / en / ja / ko …），**不支持流式**。
+  计费按音频时长：0.78 元/小时（限时 5 折 0.39 元/小时，精确到秒）。
+- **本服务的 `/api/asr`**：body 就是音频原始字节（`content-type: audio/*`）。
+  先按内容判定格式（`RIFF….WAVE` / `OggS`），再校验位数、采样率、时长、大小 ——
+  不合规直接 400 / 413，**不打到上游**；超限的请求会把流读干净再回（`readAudioBody`），
+  不污染 keep-alive 连接。成功返回 `{ok, text, durationMs, requestId, bytes, kind, seconds}`。
+  上游错误按状态码翻译成中文（400 格式 / 413 过大 / 429 并发超限 / 503 繁忙 / 504 超时）。
+- `GET /api/asr` 返回这层代理的配置（endpoint、上限、支持的采样率、计费）。
+- 用量记在 `state.asr = {calls, seconds, chars, lastAt}`，`GET /api/health` 的 `asr` 字段能看到。
 
 ## HTTP 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 聊天页面 |
-| POST | `/api/chat` | `{"message","chat","images":["<上传 id>"…]}` → NDJSON 事件流（见下节） |
-| POST | `/api/upload?name=x.png` | 上传图片：body 就是图片原始字节 → `{ok, image:{id,name,mime,size}}` |
-| GET | `/api/upload/<id>` | 取回图片（页面 `<img src>`，长缓存） |
+| POST | `/api/chat` | `{"message","chat","images":[…],"files":[{"id","name"}…]}` → NDJSON 事件流（见下节） |
+| POST | `/api/upload?name=x.md` | 上传附件（图片/任意文件）：body 是原始字节 → `{ok, file:{id,name,mime,size,kind}, image?}` |
+| GET | `/api/upload/<id>` | 取回附件（图片内联显示，`?download=1&name=` 变下载，长缓存） |
+| POST | `/api/asr` | 语音转文字：body 是音频原始字节（WAV / Ogg Opus）→ `{ok, text, durationMs, requestId}` |
+| GET | `/api/asr` | 语音代理的配置（endpoint、上限、支持的采样率、计费） |
 | GET | `/api/chats` | `{active, chats: [{id,title,updatedAt,turns,preview}], busy, busyChat}` |
 | POST | `/api/chats` | 新建会话，返回 `{chat, active, chats}` |
 | POST | `/api/chats/delete` | `{"id"}` |

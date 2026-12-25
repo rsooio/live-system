@@ -3,3 +3,4 @@ workspace/app/chats.json
 
 workspace/defs.db*
 workspace/defs.json
+workspace/defs.ts

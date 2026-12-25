@@ -121,4 +121,26 @@ assert.equal(snap.x, '10');
 assert.equal(snap.main.includes('http.createServer'), true);
 log('snapshot 导出定义', Object.keys(snap).sort().join(', '));
 
+// 11. 持久作用域：只重定义已有名字时，未变函数闭包与顶层可变值保留；新增名字才整体重建
+await live.apply({
+  p: '1',
+  pfn: '(n) => n + p',
+  counter: '0',
+  bumpCounter: '() => ++counter',
+});
+await live.call('bumpCounter');
+await live.call('bumpCounter');
+assert.equal(live.get('counter'), 2);
+await live.define('p', '5');
+assert.equal(await live.call('pfn', 1), 6); // pfn 闭包未重建，直接看到新 p
+assert.equal(live.get('counter'), 2); // 无关定义变更不重置顶层变量
+await assert.rejects(() =>
+  live.apply({ p: '7', pfn: '(() => { throw new Error("boom"); })()' }),
+);
+assert.equal(live.get('p'), 5); // 部分更新失败时回滚
+assert.equal(await live.call('pfn', 1), 6);
+await live.define('pExtra', '"extra"'); // 新增名字 -> 重建全部定义
+assert.equal(live.get('counter'), 0);
+log('持久作用域：已有名字局部重定义，闭包/变量保留');
+
 console.log('live smoke ok');

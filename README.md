@@ -16,8 +16,8 @@ npm run play
 
 ```bash
 npm run play -- "任务描述"          # 单次执行，不进入 REPL
-npm test                          # 命名空间 + SQLite 存储/历史/还原冒烟测试，不调用 API
-npm run reset:defs                # 删除 workspace/defs.db；下次启动用 seed/defs.json 重建
+npm test                          # 命名空间 + 单文件 diff 应用 + 历史/还原冒烟测试，不调用 API
+npm run reset:defs                # 删除 workspace/defs.ts 与 workspace/defs.db；下次启动用 seed/defs.json 重建
 ```
 
 默认模型为 `deepseek-chat`，可通过 `DEEPSEEK_MODEL=deepseek-reasoner` 切换。
@@ -30,8 +30,8 @@ npm run reset:defs                # 删除 workspace/defs.db；下次启动用 s
 
 > 把聊天页面改成深色模式
 
-agent 会调用 `define` 工具重定义命名空间里的 `STYLE` 表达式，刷新浏览器即可生效。
-定义与历次修改都保存在 SQLite（`workspace/defs.db`）；可按更新时间精确还原，如需还原直接提出要求即可。
+agent 会调用 `define` 工具（或直接改写 `workspace/defs.ts`）重定义命名空间里的 `STYLE` 表达式，刷新浏览器即可生效。
+当前定义保存在单文件 `workspace/defs.ts`，历次修改按批次记在 SQLite（`workspace/defs.db`）；可按更新时间精确还原，如需还原直接提出要求即可。
 
 同样的方式还可以：
 
@@ -41,37 +41,45 @@ agent 会调用 `define` 工具重定义命名空间里的 `STYLE` 表达式，�
 
 ## 思路
 
-- **单一命名空间，每个函数/变量单独一条定义。** 每个定义就是「名字 + 表达式」，
-  当前定义、变更历史、批次更新时间都存在 SQLite（`workspace/defs.db`）里；
+- **单一命名空间，单文件保存当前定义。** `workspace/defs.ts` 是唯一源文件，每个定义是
+  一个 `// @def <名字>` 块加一条顶层 `const/let/var/function/class` 声明。
   没有文件模块，也没有 import/export 和 reload。界面、对话循环、工具、HTTP 路由都在同一个命名空间里。
-- **定义历史与精确还原。** SQLite 只有一张 append-only 的 `defs` 版本表：
+- **直接编辑文件，自动 diff 变更的顶层变量。** 保存 `workspace/defs.ts` 后，宿主解析出
+  `名字 -> 表达式`，与当前命名空间比较，只重新求值变更/新增的名字（删除的名字移除）。
+  已有名字变化时在同一个持久词法作用域里重新赋值：未变函数的闭包不重建，直接看到新绑定，
+  顶层可变变量的值也保留；新增/删除名字才会重建整个作用域并重新执行全部定义。
+  解析或求值失败时旧定义保持不变。`define` / `restore_defs` 也会同步回写该文件
+  （按标准格式整体重写，直接编辑时加在文件里的注释会在下一次写回时丢失）。
+- **定义历史与精确还原。** 历史账本仍在 SQLite（`workspace/defs.db`），只有一张 append-only 的 `defs` 版本表：
   `(id, batch_id, name, source, updated_at, ord, note)`；一次 `define/apply` 追加一行一个变更
   （`source = NULL` 是删除标记），同一批共享递增的 `batch_id` 和单调的 `updated_at`。
-  当前定义 = 每个名字取最大 `batch_id` 的那一行（再过滤删除标记）；批次列表直接按 `batch_id` 分组派生。
+  `workspace/defs.ts` 不存在时，会用每个名字取最大 `batch_id` 的行（再过滤删除标记）生成初始文件；批次列表直接按 `batch_id` 分组派生。
   用 `def_history` 工具或 `GET /api/defs/history` 查看历史/批次，用 `restore_defs(at)` 或
   `POST /api/defs/restore` 精确还原到 `updated_at <= at` 的完整快照；还原本身也记成新批次。
-- **合并修改并原子应用。** `define({ defs: { 名字: 表达式, ... } })` 会把这些定义合并后
-  整体重建并求值：全部成功才一次性生效，任何一个失败整批不生效（旧定义保持可用）。
-  当前这一轮正在执行的旧代码不会被中途替换，从下一条用户消息起用新定义。
-- **函数互相引用无需重载。** 所有名字处在同一个词法作用域里，任意定义变化后整体重建，
-  其他函数自动指向新定义。长生命周期回调（如 HTTP server 路由）通过 `call('名字', ...)`
-  动态分发，server 不重启、端口不掉。
-- **跨 apply 的状态放 `state`。** 定义（变量）每次 apply 都会重新求值；需要保留的运行时
-  状态放在 `state`（`globalThis.state`）里。
+- **合并修改并原子应用。** `define({ defs: { 名字: 表达式, ... } })` 或文件编辑都会把变更
+  合并后应用：全部成功才一次性生效，任何一个失败整批不生效（部分更新已赋值项会回滚）。
+  正在执行的函数体不会被中途替换；已有名字局部重定义会立即影响同一作用域里的后续调用。
+- **函数互相引用无需重载。** 所有名字处在同一个持久词法作用域里：已有名字重定义时
+  只改绑定槽，其他函数的旧闭包自动看到新值；新增/删除名字时重建作用域。
+  长生命周期回调（如 HTTP server 路由）通过 `call('名字', ...)` 动态分发，server 不重启、端口不掉。
+- **跨重建的状态放 `state`。** 新增/删除名字或 restore 会重建作用域并重新求值全部定义
+  （顶层变量重置）；需要保留的运行时状态放在 `state`（`globalThis.state`）里。
 
 ## 目录
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/` | 宿主：`main.ts`（REPL、LLM 调用）、`store.ts`（SQLite 当前定义/历史/批次）、`live.ts`（单命名空间定义表）、`fs.ts`（文件系统）、`live-smoke.ts` / `system-smoke.ts`（冒烟测试） |
-| `workspace/defs.db` | SQLite：单表 append-only `defs`（当前定义 + 全部版本历史 + `batch_id` / `updated_at` / `ord`），自动生成、已忽略 |
-| `seed/defs.json` | 初始定义副本；数据库为空时自动导入，`npm run reset:defs` 后下次启动也用它重建 |
+| `src/` | 宿主：`main.ts`（REPL、LLM 调用、文件监听 sync）、`file-defs.ts`（单文件解析/格式化/监听）、`store.ts`（SQLite 历史/批次/快照）、`live.ts`（单命名空间定义表）、`fs.ts`（文件系统）、`live-smoke.ts` / `file-smoke.ts` / `system-smoke.ts`（冒烟测试） |
+| `workspace/defs.ts` | 当前定义的单文件源（顶层声明 + `// @def 名字` 标记），自动生成/更新、已忽略 |
+| `workspace/defs.db` | SQLite 历史账本：单表 append-only `defs`（版本历史 + `batch_id` / `updated_at` / `ord`），自动生成、已忽略 |
+| `seed/defs.json` | 初始定义副本；数据库与文件都为空时自动导入，`npm run reset:defs` 后下次启动也用它重建 |
 | `workspace/app/chats.json` | 会话历史数据（由 `persist` 相关定义读写） |
 | `workspace/app/README.md` | 聊天界面的界面细节与 HTTP 接口 |
 
 ## 注意
 
 - 同一时间只处理一个任务，重复请求返回 409。
-- 修改 agent 自身定义时，当前消息仍使用旧代码，从下一条消息开始生效。
+- 修改 agent 自身定义（定义工具或保存 `workspace/defs.ts`）时，正在执行的函数体不会被中途替换；已有名字的新定义在当前消息后续调用中立即生效，新增/删除名字后旧闭包仍指向旧一代。
+- 直接编辑 `workspace/defs.ts` 时保留每个块前的 `// @def <名字>` 标记，块内只放一条顶层声明；写坏文件不会影响当前运行的定义。
 - 保留定义名（helper）：`state`、`host`、`live`、`call`，不能拿来定义函数/变量。
 - 3456 的聊天界面由 `main()` 自动启动；被占用时会顺延端口。
