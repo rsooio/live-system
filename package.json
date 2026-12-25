@@ -7,8 +7,8 @@
     "play": "node --disable-warning=ExperimentalWarning src/main.ts",
     "test": "node --disable-warning=ExperimentalWarning src/live-smoke.ts && node --disable-warning=ExperimentalWarning src/system-smoke.ts",
     "test:live": "node --disable-warning=ExperimentalWarning src/live-smoke.ts",
-    "reset:agent": "cp seed/defs.json workspace/defs.json",
-    "reset:defs": "cp seed/defs.json workspace/defs.json"
+    "reset:agent": "rm -f workspace/defs.db workspace/defs.db-wal workspace/defs.db-shm workspace/defs.json",
+    "reset:defs": "rm -f workspace/defs.db workspace/defs.db-wal workspace/defs.db-shm workspace/defs.json"
   },
   "dependencies": {
     "fzf": "^0.5.2"

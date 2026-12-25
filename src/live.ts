@@ -5,6 +5,27 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as
 const NAME_RE = /^[A-Za-z_$][\w$]*$/;
 const RESERVED = new Set(['arguments', 'eval']);
 
+export interface DefChange {
+  name: string;
+  /** null 表示删除 */
+  source: string | null;
+}
+
+export interface LiveNamespaceOptions {
+  /** 每次 apply / replace 成功提交后调用；changes 只包含真正发生变化的定义。 */
+  onApply?: (
+    snapshot: Record<string, string>,
+    changes: DefChange[],
+    meta?: { note?: string },
+  ) => void | Promise<void>;
+  /** 定义历史（由宿主注入，一般来自 SQLite store）。 */
+  history?: (name?: string, limit?: number) => any;
+  /** apply / restore 批次列表。 */
+  batches?: (limit?: number) => any;
+  /** 某个更新时间点的完整快照。 */
+  snapshotAt?: (at: number) => Record<string, string>;
+}
+
 /**
  * 单一命名空间的实时定义表（类似 Lisp 的 define）。
  *
@@ -28,20 +49,24 @@ export class LiveNamespace {
   private values: Record<string, unknown> = {};
   private readonly helpers: Record<string, unknown>;
   private readonly helperNames: string[];
-  private readonly onApply?: (snapshot: Record<string, string>) => void | Promise<void>;
+  private readonly options: LiveNamespaceOptions;
   private readonly jsCache = new Map<string, string>();
 
-  constructor(
-    helpers: Record<string, unknown> = {},
-    options: { onApply?: (snapshot: Record<string, string>) => void | Promise<void> } = {},
-  ) {
+  constructor(helpers: Record<string, unknown> = {}, options: LiveNamespaceOptions = {}) {
     this.helpers = {
       call: (name: string, ...args: unknown[]) => this.call(name, ...args),
       live: this,
       ...helpers,
     };
     this.helperNames = Object.keys(this.helpers);
-    this.onApply = options.onApply;
+    this.options = options;
+  }
+
+  private validateName(name: string): void {
+    if (!NAME_RE.test(name)) throw new Error(`非法定义名: ${name}`);
+    if (RESERVED.has(name) || this.helperNames.includes(name)) {
+      throw new Error(`保留名字: ${name}`);
+    }
   }
 
   has(name: string): boolean {
@@ -60,7 +85,7 @@ export class LiveNamespace {
     return [...this.defs.keys()];
   }
 
-  /** 所有定义的「名字 -> 表达式」，可直接落盘或作为一次 apply 的输入。 */
+  /** 所有定义的「名字 -> 表达式」，保持当前定义顺序。 */
   snapshot(): Record<string, string> {
     return Object.fromEntries(this.defs);
   }
@@ -71,14 +96,15 @@ export class LiveNamespace {
     return this.get(name);
   }
 
-  /** 合并一批定义并整体应用；任一表达式编译/求值失败则整批不生效。 */
-  async apply(entries: Record<string, string>): Promise<string[]> {
-    const next = new Map(this.defs);
+  /**
+   * 合并一批定义并整体应用；任一表达式编译/求值失败则整批不生效。
+   * opts.persist=false 用于宿主启动时从数据库恢复当前定义（不重复写历史）。
+   */
+  async apply(entries: Record<string, string>, opts: { persist?: boolean } = {}): Promise<string[]> {
+    const prev = this.defs;
+    const next = new Map(prev);
     for (const [name, source] of Object.entries(entries)) {
-      if (!NAME_RE.test(name)) throw new Error(`非法定义名: ${name}`);
-      if (RESERVED.has(name) || this.helperNames.includes(name)) {
-        throw new Error(`保留名字: ${name}`);
-      }
+      this.validateName(name);
       next.set(name, String(source));
     }
 
@@ -88,11 +114,55 @@ export class LiveNamespace {
       unknown
     >;
 
+    const changes: DefChange[] = [];
+    for (const [name, source] of next) {
+      if (prev.get(name) !== source) changes.push({ name, source });
+    }
+
     // 全部成功后才提交
     this.defs = next;
     this.values = values;
-    if (this.onApply) await this.onApply(this.snapshot());
+    if (opts.persist !== false && this.options.onApply) {
+      await this.options.onApply(this.snapshot(), changes);
+    }
     return Object.keys(entries);
+  }
+
+  /** 用一份完整快照原子替换整个命名空间（用于精确还原到某个时间点）。 */
+  async replace(entries: Record<string, string>, opts: { persist?: boolean; note?: string } = {}): Promise<string[]> {
+    const prev = this.defs;
+    const next = new Map<string, string>();
+    for (const [name, source] of Object.entries(entries)) {
+      this.validateName(name);
+      next.set(name, String(source));
+    }
+
+    const factory = this.compile(next);
+    const values = (await factory(...this.helperNames.map((name) => this.helpers[name]))) as Record<
+      string,
+      unknown
+    >;
+
+    const changes: DefChange[] = [];
+    for (const [name, source] of next) {
+      if (prev.get(name) !== source) changes.push({ name, source });
+    }
+    for (const name of prev.keys()) {
+      if (!next.has(name)) changes.push({ name, source: null });
+    }
+
+    this.defs = next;
+    this.values = values;
+    if (opts.persist !== false && this.options.onApply) {
+      await this.options.onApply(this.snapshot(), changes, opts.note ? { note: opts.note } : undefined);
+    }
+    return changes.map((c) => c.name);
+  }
+
+  async remove(...names: string[]): Promise<string[]> {
+    const entries = this.snapshot();
+    for (const name of names) delete entries[name];
+    return this.replace(entries);
   }
 
   /** 调用命名空间里的函数。 */
@@ -106,6 +176,31 @@ export class LiveNamespace {
   /** 启动入口：调用 main()。 */
   start(): Promise<any> {
     return this.call('main');
+  }
+
+  /** 定义变更历史；name 省略时返回最近的变更摘要。 */
+  history(name?: string, limit?: number): any {
+    if (!this.options.history) throw new Error('未配置定义历史存储');
+    return this.options.history(name, limit);
+  }
+
+  /** apply / restore 批次列表（含更新时间）。 */
+  batches(limit?: number): any {
+    if (!this.options.batches) throw new Error('未配置定义历史存储');
+    return this.options.batches(limit);
+  }
+
+  /** 某个更新时间点的完整定义快照（不改变当前命名空间）。 */
+  snapshotAt(at: number): Record<string, string> {
+    if (!this.options.snapshotAt) throw new Error('未配置定义历史存储');
+    return this.options.snapshotAt(at);
+  }
+
+  /** 精确还原到某个更新时间点（含该时刻），并把还原本身记录为一个新批次。 */
+  async restoreTo(at: number): Promise<{ at: number; changed: string[] }> {
+    const snapshot = this.snapshotAt(at);
+    const changed = await this.replace(snapshot, { note: `restore:${at}` });
+    return { at, changed };
   }
 
   private compile(defs: Map<string, string>): Function {

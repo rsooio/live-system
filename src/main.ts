@@ -1,14 +1,15 @@
-import { access, cp, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Workspace } from './fs.ts';
 import { LiveNamespace } from './live.ts';
+import { DefStore } from './store.ts';
 
 const ENDPOINT = 'https://api.deepseek.com/chat/completions';
 
 const workspace = new Workspace(fileURLToPath(new URL('../workspace/', import.meta.url)));
-const defsPath = path.join(workspace.root, 'defs.json');
+const dbPath = path.join(workspace.root, 'defs.db');
 const seedDefs = fileURLToPath(new URL('../seed/defs.json', import.meta.url));
 
 const apiKey = process.env.DEEPSEEK_API_KEY;
@@ -43,30 +44,39 @@ const host = { workspace, llm };
 // 模块与内核共享同一个 realm
 Object.assign(globalThis, { state, host });
 
-// 首次运行：从 seed 拷一份初始定义快照
-if (!(await access(defsPath).then(() => true, () => false))) {
-  await cp(seedDefs, defsPath);
+const store = new DefStore(dbPath);
+
+// 首次运行（或 reset 后）：初始化 SQLite，并记录第 1 个历史批次。
+// 兼容旧版：如果 workspace/defs.json 还在，先把它迁移进 SQLite。
+if (!store.hasData()) {
+  const legacy = path.join(workspace.root, 'defs.json');
+  const hasLegacy = await access(legacy).then(() => true, () => false);
+  const from = hasLegacy ? legacy : seedDefs;
+  const seed = JSON.parse(await readFile(from, 'utf8')) as Record<string, string>;
+  store.seed(seed, hasLegacy ? 'migrate:defs.json' : 'seed');
+  console.log(`[defs] 初始化 ${dbPath}（${Object.keys(seed).length} 条定义，来源 ${path.basename(from)}）`);
 }
 
 const live = new LiveNamespace(
   { state, host },
   {
-    // 每次 define/apply 成功后自动保存快照（不需要手动写文件再 reload）
-    async onApply(snapshot) {
-      const tmp = defsPath + '.tmp';
-      await writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf8');
-      await rename(tmp, defsPath);
+    // 每次 define/apply 成功后写入 SQLite：当前 defs + 历史 + 批次更新时间
+    onApply(snapshot, changes, meta) {
+      store.applyChanges(changes, { order: Object.keys(snapshot), note: meta?.note });
     },
+    history: (name, limit) => store.history(name, limit),
+    batches: (limit) => store.batches(limit),
+    snapshotAt: (at) => store.snapshotAt(at),
   },
 );
 (globalThis as any).live = live;
 
 try {
-  const snapshot = JSON.parse(await readFile(defsPath, 'utf8')) as Record<string, string>;
-  await live.apply(snapshot);
+  const current = store.load();
+  await live.apply(current, { persist: false });
 } catch (error) {
-  console.error(`加载 defs.json 失败: ${(error as Error).message}`);
-  console.error('可运行 npm run reset:agent 恢复初始定义');
+  console.error(`加载 defs.db 失败: ${(error as Error).message}`);
+  console.error('可运行 npm run reset:defs 删除数据库并从 seed 重建');
   process.exit(1);
 }
 
@@ -88,7 +98,7 @@ if (oneShot) {
   }
 } else {
   console.log(`live namespace playground  model=${model}  workspace=${workspace.root}`);
-  console.log('宿主只负责 llm/文件系统/定义快照；所有代码在单一命名空间的定义里。Ctrl+D 退出。\n');
+  console.log(`defs: ${dbPath}  defs/history/batches 均存 SQLite。Ctrl+D 退出。\n`);
   const reader = createLineReader();
   for (;;) {
     const line = await reader.next();

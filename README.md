@@ -16,8 +16,8 @@ npm run play
 
 ```bash
 npm run play -- "任务描述"          # 单次执行，不进入 REPL
-npm test                          # 命名空间 + 定义快照冒烟测试，不调用 API
-npm run reset:defs                # 用 seed/defs.json 覆盖 workspace/defs.json，恢复初始定义
+npm test                          # 命名空间 + SQLite 存储/历史/还原冒烟测试，不调用 API
+npm run reset:defs                # 删除 workspace/defs.db；下次启动用 seed/defs.json 重建
 ```
 
 默认模型为 `deepseek-chat`，可通过 `DEEPSEEK_MODEL=deepseek-reasoner` 切换。
@@ -31,7 +31,7 @@ npm run reset:defs                # 用 seed/defs.json 覆盖 workspace/defs.jso
 > 把聊天页面改成深色模式
 
 agent 会调用 `define` 工具重定义命名空间里的 `STYLE` 表达式，刷新浏览器即可生效。
-所有定义会自动保存到 `workspace/defs.json`（重启后恢复），如需还原，再次提出要求即可。
+定义与历次修改都保存在 SQLite（`workspace/defs.db`）；可按更新时间精确还原，如需还原直接提出要求即可。
 
 同样的方式还可以：
 
@@ -42,8 +42,12 @@ agent 会调用 `define` 工具重定义命名空间里的 `STYLE` 表达式，�
 ## 思路
 
 - **单一命名空间，每个函数/变量单独一条定义。** 每个定义就是「名字 + 表达式」，
-  全部保存在 `workspace/defs.json` 里；没有文件模块，也没有 import/export 和 reload。
-  界面、对话循环、工具、HTTP 路由都在同一个命名空间里。
+  当前定义、变更历史、批次更新时间都存在 SQLite（`workspace/defs.db`）里；
+  没有文件模块，也没有 import/export 和 reload。界面、对话循环、工具、HTTP 路由都在同一个命名空间里。
+- **定义历史与精确还原。** 每次 `define/apply` 都在一个事务里写入 `defs` 当前表和 `def_history`
+  历史表，同一批变更共享一个单调递增的 `updated_at`（毫秒时间戳）。用 `def_history` 工具或
+  `GET /api/defs/history` 查看历史/批次，用 `restore_defs(at)` 或 `POST /api/defs/restore`
+  把整个命名空间精确还原到 `updated_at <= at` 的完整快照；还原本身也会记成新批次，可以再恢复回去。
 - **合并修改并原子应用。** `define({ defs: { 名字: 表达式, ... } })` 会把这些定义合并后
   整体重建并求值：全部成功才一次性生效，任何一个失败整批不生效（旧定义保持可用）。
   当前这一轮正在执行的旧代码不会被中途替换，从下一条用户消息起用新定义。
@@ -57,9 +61,9 @@ agent 会调用 `define` 工具重定义命名空间里的 `STYLE` 表达式，�
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/` | 宿主：`main.ts`（REPL、LLM 调用、定义快照持久化）、`live.ts`（单命名空间定义表）、`fs.ts`（文件系统）、`live-smoke.ts` / `system-smoke.ts`（冒烟测试） |
-| `workspace/defs.json` | 当前全部定义（名字 -> 表达式）的快照，每次 define/apply 自动更新 |
-| `seed/defs.json` | 初始定义副本，`npm run reset:defs` 用它覆盖 |
+| `src/` | 宿主：`main.ts`（REPL、LLM 调用）、`store.ts`（SQLite 当前定义/历史/批次）、`live.ts`（单命名空间定义表）、`fs.ts`（文件系统）、`live-smoke.ts` / `system-smoke.ts`（冒烟测试） |
+| `workspace/defs.db` | SQLite：`defs` 当前定义、`def_history` 变更历史、`def_batches` 批次更新时间（自动生成，已忽略） |
+| `seed/defs.json` | 初始定义副本；数据库为空时自动导入，`npm run reset:defs` 后下次启动也用它重建 |
 | `workspace/app/chats.json` | 会话历史数据（由 `persist` 相关定义读写） |
 | `workspace/app/README.md` | 聊天界面的界面细节与 HTTP 接口 |
 

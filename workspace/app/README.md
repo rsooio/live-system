@@ -52,8 +52,8 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 
 ## 定义（单一命名空间）
 
-聊天界面、对话循环、工具全部是 `workspace/defs.json` 里的名字 -> 表达式定义，
-没有单独的文件模块：
+聊天界面、对话循环、工具全部是单一命名空间里的名字 -> 表达式定义，
+当前定义与历史存在 SQLite（`workspace/defs.db`），没有单独的文件模块：
 
 - `start(port = 3456)` / `stop()` / `isRunning()` / `url()` — `node:http` 监听与分发；
   每条请求通过 `call('handle', req, res)` 找最新一代的 `handle`，server 不重启、端口不掉。
@@ -69,7 +69,14 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 - `ask` / `getSystemPrompt` / `tools` / `invoke` / `main` — 对话循环、系统提示、工具定义与执行、启动函数。
 
 修改定义用 `define` 工具（`{ defs: { 名字: 表达式 } }`）或 `live.apply(...)`；一批修改原子生效，
-宿主会自动保存 `workspace/defs.json`。不需要写文件再 reload。
+宿主会在一个事务里写入 SQLite（当前定义 + 历史 + 更新时间）。不需要写文件再 reload。
+
+定义查看器在 `/defs`，相关 JSON 接口：
+- `GET /api/defs/history?name=&limit=` — 给 `name` 返回该定义的历史版本（含 `source`/`updated_at`）；
+  不给 `name` 返回最近的 apply/restore 批次（含可用于还原的 `at` 时间戳）。
+- `GET /api/defs/snapshot?at=<时间戳>` — 只看某个更新时间点的完整快照，不改变当前定义。
+- `POST /api/defs/restore` `{"at": <时间戳>}` — 精确还原整个命名空间到 `updated_at <= at`；
+  还原本身作为新批次（`note: restore:<at>`）记录，可再次还原到之后的时间点。
 
 ## Base path
 
