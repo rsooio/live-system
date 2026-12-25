@@ -9,11 +9,11 @@ export interface DefChange {
 
 export interface HistoryRow {
   id: number;
+  batch_id: number;
   name: string;
   source: string | null;
   op: 'define' | 'delete';
   updated_at: number;
-  batch_id: number;
   ord: number;
 }
 
@@ -26,15 +26,16 @@ export interface BatchRow {
 }
 
 /**
- * defs 的 SQLite 存储。
+ * defs 的 SQLite 存储（单表 append-only）。
  *
- * - defs：当前生效的定义（name -> source），带 updated_at / batch_id / ord。
- * - def_history：每次变更追加一行（op = define / delete），source 为 NULL 表示删除；
- *   每条历史都记录 updated_at（同一批 define/apply 共享一个单调递增的时间戳）。
- * - def_batches：每次 apply / restore 一批，记录更新时间 at、变更名单 names、备注 note。
+ * 表 defs 的每一行是一次版本写入：
+ *   (id, batch_id, name, source, updated_at, ord, note)
+ *   - source = NULL 是删除标记（tombstone），避免还原删除后旧版本“复活”
+ *   - 同一批 define/apply/restore 的行共享同一个 batch_id 与单调递增的 updated_at
  *
- * 精确还原：restoreSnapshot(at) 取 updated_at <= at 的每个名字最后一条历史，
- * 按当时的定义顺序还原出完整快照；同一批的所有变更共享同一个 at，不会只还原一半。
+ * 当前定义 = 每个 name 取 batch_id 最大的那一行（若 source 为 NULL 则视为已删除）。
+ * 批次信息（at / note / names）直接从 defs 按 batch_id 分组派生，不需要单独的表。
+ * 精确还原 = 取 updated_at <= at 的每个 name 最大 batch_id 行，过滤掉 tombstone。
  */
 export class DefStore {
   readonly file: string;
@@ -46,31 +47,18 @@ export class DefStore {
     this.db = new DatabaseSync(file);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS defs (
-        name TEXT PRIMARY KEY,
-        source TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        batch_id INTEGER NOT NULL,
-        ord INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS def_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id INTEGER NOT NULL,
         name TEXT NOT NULL,
         source TEXT,
-        op TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
-        batch_id INTEGER NOT NULL,
-        ord INTEGER NOT NULL
+        ord INTEGER NOT NULL,
+        note TEXT,
+        UNIQUE(batch_id, name)
       );
-      CREATE TABLE IF NOT EXISTS def_batches (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        at INTEGER NOT NULL,
-        names TEXT NOT NULL,
-        note TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_def_history_name ON def_history(name, id);
-      CREATE INDEX IF NOT EXISTS idx_def_history_at ON def_history(updated_at, id);
-      CREATE INDEX IF NOT EXISTS idx_def_history_batch ON def_history(batch_id);
-      CREATE INDEX IF NOT EXISTS idx_def_batches_at ON def_batches(at);
+      CREATE INDEX IF NOT EXISTS idx_defs_name ON defs(name, batch_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_defs_batch ON defs(batch_id);
+      CREATE INDEX IF NOT EXISTS idx_defs_at ON defs(updated_at, batch_id);
     `);
   }
 
@@ -79,12 +67,17 @@ export class DefStore {
   }
 
   hasData(): boolean {
-    const row = this.db.prepare('SELECT COUNT(*) AS c FROM def_batches').get() as any;
+    const row = this.db.prepare('SELECT COUNT(*) AS c FROM defs').get() as any;
     return Number(row?.c ?? 0) > 0;
   }
 
+  private nextBatchId(): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(batch_id), 0) + 1 AS b FROM defs').get() as any;
+    return Number(row.b);
+  }
+
   private nextAt(): number {
-    const row = this.db.prepare('SELECT COALESCE(MAX(at), 0) AS m FROM def_batches').get() as any;
+    const row = this.db.prepare('SELECT COALESCE(MAX(updated_at), 0) AS m FROM defs').get() as any;
     return Math.max(Date.now(), Number(row?.m ?? 0) + 1);
   }
 
@@ -104,43 +97,43 @@ export class DefStore {
     }
   }
 
-  /** 当前所有定义，按 ord 顺序返回（名字顺序会影响初始化时值表达式的求值）。 */
+  /** 当前所有定义（每个名字取最大 batch_id；source 为 NULL 表示已删除），按 ord 顺序。 */
   load(): Record<string, string> {
     const rows = this.db
-      .prepare('SELECT name, source FROM defs ORDER BY ord ASC, rowid ASC')
-      .all() as Array<{ name: string; source: string }>;
+      .prepare(
+        `SELECT d.name, d.source, d.ord
+         FROM defs d
+         JOIN (SELECT name, MAX(batch_id) AS mb FROM defs GROUP BY name) m
+           ON d.name = m.name AND d.batch_id = m.mb
+         WHERE d.source IS NOT NULL
+         ORDER BY d.ord ASC, d.id ASC`,
+      )
+      .all() as Array<{ name: string; source: string; ord: number }>;
     const out: Record<string, string> = {};
     for (const row of rows) out[row.name] = row.source;
     return out;
   }
 
-  /** 首次初始化：把一整份快照写入 defs 与历史，作为第 1 个批次。 */
+  /** 首次初始化：把一整份快照作为第 1 个批次写入。 */
   seed(defs: Record<string, string>, note = 'seed'): { at: number; batchId: number } {
     if (this.hasData()) throw new Error('defs 数据库已有数据，不能重复 seed');
     const entries = Object.entries(defs);
     return this.transaction(() => {
       const at = this.nextAt();
-      const insertBatch = this.db.prepare('INSERT INTO def_batches (at, names, note) VALUES (?, ?, ?)');
-      const batchId = Number(insertBatch.run(at, JSON.stringify(entries.map(([name]) => name)), note).lastInsertRowid);
-      const insertDef = this.db.prepare(
-        'INSERT INTO defs (name, source, updated_at, batch_id, ord) VALUES (?, ?, ?, ?, ?)',
-      );
-      const insertHistory = this.db.prepare(
-        "INSERT INTO def_history (name, source, op, updated_at, batch_id, ord) VALUES (?, ?, 'define', ?, ?, ?)",
+      const batchId = this.nextBatchId();
+      const insert = this.db.prepare(
+        'INSERT INTO defs (batch_id, name, source, updated_at, ord, note) VALUES (?, ?, ?, ?, ?, ?)',
       );
       entries.forEach(([name, source], ord) => {
-        const text = String(source);
-        insertDef.run(name, text, at, batchId, ord);
-        insertHistory.run(name, text, at, batchId, ord);
+        insert.run(batchId, name, String(source), at, ord, note);
       });
       return { at, batchId };
     });
   }
 
   /**
-   * 应用一批变更（来自 LiveNamespace.apply / replace / restore）：
-   * 同一批共享一个单调递增的 updated_at，全部在一个事务里完成。
-   * order 是当前完整定义顺序（用于新建定义分配/还原 ord）。
+   * 应用一批变更：每个变更追加一行（定义或删除标记），全部在一个事务里完成。
+   * order 是当前完整定义顺序（用于确定 ord）。
    */
   applyChanges(
     changes: DefChange[],
@@ -149,85 +142,83 @@ export class DefStore {
     if (!changes.length) return null;
     return this.transaction(() => {
       const at = this.nextAt();
-      const order = opts.order;
-      const ordOf = new Map<string, number>();
-      if (order) order.forEach((name, index) => ordOf.set(name, index));
+      const batchId = this.nextBatchId();
+      const note = opts.note ?? null;
 
-      const getDef = this.db.prepare('SELECT ord FROM defs WHERE name = ?');
+      const ordOf = new Map<string, number>();
+      if (opts.order) opts.order.forEach((name, index) => ordOf.set(name, index));
+
+      const latestOrd = this.db.prepare(
+        'SELECT ord FROM defs WHERE name = ? ORDER BY batch_id DESC, id DESC LIMIT 1',
+      );
       const maxRow = this.db.prepare('SELECT COALESCE(MAX(ord), -1) AS m FROM defs').get() as any;
       let nextOrd = Number(maxRow?.m ?? -1) + 1;
 
+      const insert = this.db.prepare(
+        'INSERT INTO defs (batch_id, name, source, updated_at, ord, note) VALUES (?, ?, ?, ?, ?, ?)',
+      );
       const changedNames = changes.map((c) => c.name);
-      const insertBatch = this.db.prepare('INSERT INTO def_batches (at, names, note) VALUES (?, ?, ?)');
-      const batchId = Number(insertBatch.run(at, JSON.stringify(changedNames), opts.note ?? null).lastInsertRowid);
-
-      const insertDef = this.db.prepare(
-        'INSERT INTO defs (name, source, updated_at, batch_id, ord) VALUES (?, ?, ?, ?, ?)',
-      );
-      const updateDef = this.db.prepare(
-        'UPDATE defs SET source = ?, updated_at = ?, batch_id = ?, ord = ? WHERE name = ?',
-      );
-      const deleteDef = this.db.prepare('DELETE FROM defs WHERE name = ?');
-      const insertHistory = this.db.prepare(
-        'INSERT INTO def_history (name, source, op, updated_at, batch_id, ord) VALUES (?, ?, ?, ?, ?, ?)',
-      );
-
       for (const change of changes) {
-        const existing = getDef.get(change.name) as any;
         let ord: number;
-        if (ordOf.has(change.name)) ord = ordOf.get(change.name)!;
-        else if (existing) ord = Number(existing.ord);
-        else ord = nextOrd++;
-        if (change.source === null) {
-          if (!existing) continue;
-          deleteDef.run(change.name);
-          insertHistory.run(change.name, null, 'delete', at, batchId, ord);
+        if (ordOf.has(change.name)) {
+          ord = ordOf.get(change.name)!;
         } else {
-          const source = String(change.source);
-          if (existing) updateDef.run(source, at, batchId, ord, change.name);
-          else insertDef.run(change.name, source, at, batchId, ord);
-          insertHistory.run(change.name, source, 'define', at, batchId, ord);
+          const prev = latestOrd.get(change.name) as any;
+          ord = prev ? Number(prev.ord) : nextOrd++;
         }
+        const source = change.source === null ? null : String(change.source);
+        insert.run(batchId, change.name, source, at, ord, note);
       }
-
-      // 让当前定义顺序与内存里的快照顺序一致（还原后顺序可能改变）
-      if (order) {
-        const updateOrd = this.db.prepare('UPDATE defs SET ord = ? WHERE name = ?');
-        for (let i = 0; i < order.length; i++) updateOrd.run(i, order[i]);
-      }
-
       return { at, batchId, changed: changedNames };
     });
   }
 
-  /** 名字的变更历史（含源码）；不传 name 返回最近的逐条变更摘要。 */
+  /** 名字的变更历史（含源码）；不传 name 返回最近的变更摘要。 */
   history(name?: string, limit = 50): HistoryRow[] | Array<Omit<HistoryRow, 'source'> & { size: number }> {
     const n = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 50)));
     if (name) {
       const rows = this.db
         .prepare(
-          'SELECT id, name, source, op, updated_at, batch_id, ord FROM def_history WHERE name = ? ORDER BY id DESC LIMIT ?',
+          'SELECT id, batch_id, name, source, updated_at, ord FROM defs WHERE name = ? ORDER BY batch_id DESC, id DESC LIMIT ?',
         )
         .all(name, n) as any[];
-      return rows.map((r) => ({ ...r, op: r.op as 'define' | 'delete' }));
+      return rows.map((r) => ({
+        ...r,
+        op: (r.source === null ? 'delete' : 'define') as 'define' | 'delete',
+      }));
     }
     const rows = this.db
       .prepare(
-        'SELECT id, name, op, updated_at, batch_id, ord, length(source) AS size FROM def_history ORDER BY id DESC LIMIT ?',
+        'SELECT id, batch_id, name, source IS NULL AS is_delete, updated_at, ord, length(source) AS size FROM defs ORDER BY id DESC LIMIT ?',
       )
       .all(n) as any[];
-    return rows.map((r) => ({ ...r, op: r.op as 'define' | 'delete' }));
+    return rows.map((r) => ({
+      id: Number(r.id),
+      batch_id: Number(r.batch_id),
+      name: r.name,
+      op: (r.is_delete ? 'delete' : 'define') as 'define' | 'delete',
+      updated_at: Number(r.updated_at),
+      ord: Number(r.ord),
+      size: Number(r.size ?? 0),
+    }));
   }
 
-  /** 最近的 apply / restore 批次（含更新时间，可用于 restoreTo）。 */
+  /** 最近的 apply / restore 批次（由 defs 表按 batch_id 分组派生）。 */
   batches(limit = 50): BatchRow[] {
     const n = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 50)));
     const rows = this.db
-      .prepare('SELECT id, at, names, note FROM def_batches ORDER BY id DESC LIMIT ?')
+      .prepare(
+        `SELECT batch_id AS id, MIN(updated_at) AS at, MAX(note) AS note,
+                COUNT(*) AS count, GROUP_CONCAT(name, ',') AS names
+         FROM defs
+         GROUP BY batch_id
+         ORDER BY batch_id DESC
+         LIMIT ?`,
+      )
       .all(n) as any[];
     return rows.map((r) => {
-      const names = JSON.parse(r.names || '[]') as string[];
-      return { id: Number(r.id), at: Number(r.at), note: r.note ?? null, names, count: names.length };
+      const names = String(r.names ?? '').split(',').filter(Boolean);
+      return { id: Number(r.id), at: Number(r.at), note: r.note ?? null, names, count: Number(r.count) };
     });
   }
 
@@ -235,20 +226,20 @@ export class DefStore {
   snapshotAt(at: number): Record<string, string> {
     const time = Number(at);
     if (!Number.isFinite(time)) throw new Error(`非法时间戳: ${at}`);
-    const has = this.db.prepare('SELECT COUNT(*) AS c FROM def_batches WHERE at <= ?').get(time) as any;
+    const has = this.db.prepare('SELECT COUNT(*) AS c FROM defs WHERE updated_at <= ?').get(time) as any;
     if (Number(has?.c ?? 0) === 0) throw new Error(`没有 <= ${time} 的历史记录`);
     const rows = this.db
       .prepare(
-        `SELECT h.name, h.source, h.ord
-         FROM def_history h
+        `SELECT d.name, d.source, d.ord
+         FROM defs d
          JOIN (
-           SELECT name, MAX(id) AS mid
-           FROM def_history
+           SELECT name, MAX(batch_id) AS mb
+           FROM defs
            WHERE updated_at <= ?
            GROUP BY name
-         ) x ON h.id = x.mid
-         WHERE h.source IS NOT NULL
-         ORDER BY h.ord ASC, h.id ASC`,
+         ) m ON d.name = m.name AND d.batch_id = m.mb
+         WHERE d.source IS NOT NULL
+         ORDER BY d.ord ASC, d.id ASC`,
       )
       .all(time) as Array<{ name: string; source: string; ord: number }>;
     const out: Record<string, string> = {};
@@ -260,10 +251,13 @@ export class DefStore {
     const row = this.db
       .prepare(
         `SELECT
-           (SELECT COUNT(*) FROM defs) AS defs,
-           (SELECT COUNT(*) FROM def_history) AS history,
-           (SELECT COUNT(*) FROM def_batches) AS batches,
-           (SELECT MAX(at) FROM def_batches) AS lastAt`,
+           (SELECT COUNT(*) FROM defs d
+              JOIN (SELECT name, MAX(batch_id) AS mb FROM defs GROUP BY name) m
+                ON d.name = m.name AND d.batch_id = m.mb
+              WHERE d.source IS NOT NULL) AS defs,
+           (SELECT COUNT(*) FROM defs) AS history,
+           (SELECT COUNT(DISTINCT batch_id) FROM defs) AS batches,
+           (SELECT MAX(updated_at) FROM defs) AS lastAt`,
       )
       .get() as any;
     return {

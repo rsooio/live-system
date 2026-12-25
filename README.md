@@ -44,10 +44,12 @@ agent 会调用 `define` 工具重定义命名空间里的 `STYLE` 表达式，�
 - **单一命名空间，每个函数/变量单独一条定义。** 每个定义就是「名字 + 表达式」，
   当前定义、变更历史、批次更新时间都存在 SQLite（`workspace/defs.db`）里；
   没有文件模块，也没有 import/export 和 reload。界面、对话循环、工具、HTTP 路由都在同一个命名空间里。
-- **定义历史与精确还原。** 每次 `define/apply` 都在一个事务里写入 `defs` 当前表和 `def_history`
-  历史表，同一批变更共享一个单调递增的 `updated_at`（毫秒时间戳）。用 `def_history` 工具或
-  `GET /api/defs/history` 查看历史/批次，用 `restore_defs(at)` 或 `POST /api/defs/restore`
-  把整个命名空间精确还原到 `updated_at <= at` 的完整快照；还原本身也会记成新批次，可以再恢复回去。
+- **定义历史与精确还原。** SQLite 只有一张 append-only 的 `defs` 版本表：
+  `(id, batch_id, name, source, updated_at, ord, note)`；一次 `define/apply` 追加一行一个变更
+  （`source = NULL` 是删除标记），同一批共享递增的 `batch_id` 和单调的 `updated_at`。
+  当前定义 = 每个名字取最大 `batch_id` 的那一行（再过滤删除标记）；批次列表直接按 `batch_id` 分组派生。
+  用 `def_history` 工具或 `GET /api/defs/history` 查看历史/批次，用 `restore_defs(at)` 或
+  `POST /api/defs/restore` 精确还原到 `updated_at <= at` 的完整快照；还原本身也记成新批次。
 - **合并修改并原子应用。** `define({ defs: { 名字: 表达式, ... } })` 会把这些定义合并后
   整体重建并求值：全部成功才一次性生效，任何一个失败整批不生效（旧定义保持可用）。
   当前这一轮正在执行的旧代码不会被中途替换，从下一条用户消息起用新定义。
@@ -62,7 +64,7 @@ agent 会调用 `define` 工具重定义命名空间里的 `STYLE` 表达式，�
 | 路径 | 说明 |
 | --- | --- |
 | `src/` | 宿主：`main.ts`（REPL、LLM 调用）、`store.ts`（SQLite 当前定义/历史/批次）、`live.ts`（单命名空间定义表）、`fs.ts`（文件系统）、`live-smoke.ts` / `system-smoke.ts`（冒烟测试） |
-| `workspace/defs.db` | SQLite：`defs` 当前定义、`def_history` 变更历史、`def_batches` 批次更新时间（自动生成，已忽略） |
+| `workspace/defs.db` | SQLite：单表 append-only `defs`（当前定义 + 全部版本历史 + `batch_id` / `updated_at` / `ord`），自动生成、已忽略 |
 | `seed/defs.json` | 初始定义副本；数据库为空时自动导入，`npm run reset:defs` 后下次启动也用它重建 |
 | `workspace/app/chats.json` | 会话历史数据（由 `persist` 相关定义读写） |
 | `workspace/app/README.md` | 聊天界面的界面细节与 HTTP 接口 |
