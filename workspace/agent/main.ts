@@ -1,5 +1,6 @@
 import { getSystemPrompt } from './prompt.ts';
 import { tools, invoke } from './tools.ts';
+import { complete, flattenServerCalls, messageCitations } from './llm.ts';
 
 export interface ChatMessage {
   role: string;
@@ -11,10 +12,12 @@ export interface ChatMessage {
 
 /** 事件类型：/api/chat 直接把它们逐行写进 NDJSON，页面按 type 渲染。 */
 export interface ChatEvent {
-  type: 'assistant' | 'tool_call' | 'tool_result' | 'error';
+  type: 'assistant' | 'tool_call' | 'tool_result' | 'error' | 'sources' | 'aborted' | 'injected';
   text?: string;
   name?: string;
   args?: string;
+  /** type==='sources'：本轮联网引用（url + title）。 */
+  sources?: Array<{ url: string; title: string }>;
 }
 
 export type OnEvent = (ev: ChatEvent) => void;
@@ -27,6 +30,116 @@ export interface ChatTurn {
   steps: ChatEvent[];
 }
 
+/** 一次 ask 最长允许跑多久（防止整个循环卡在某个工具上）。 */
+const ASK_DEADLINE_MS = 8 * 60 * 1000;
+/** 单次模型调用超时。 */
+const LLM_TIMEOUT_MS = 120000;
+
+/**
+ * 联网搜索模式（state.settings.webSearch）：
+ *   'auto'   —— 客户端 web_search / web_fetch 工具可用，模型自行决定是否联网（默认）
+ *   'server' —— 改走 DeepSeek 服务端搜索工具 deepseek_web_search，模型自己搜、带 citations
+ *   'off'    —— 去掉所有搜索工具，纯离线
+ */
+function searchMode(): 'auto' | 'server' | 'off' {
+  const v = (globalThis as any).state?.settings?.webSearch;
+  if (v === 'server' || v === 'off') return v;
+  return 'auto';
+}
+
+/** 本轮实际给模型的工具：off 时摘掉 web_search / web_fetch。 */
+function toolsForMode(mode: 'auto' | 'server' | 'off'): any[] {
+  if (mode !== 'off') return tools;
+  return tools.filter((t: any) => !['web_search', 'web_fetch'].includes(t?.function?.name));
+}
+
+/** 把模型的服务端搜索步骤摊成页面上的工具卡事件。 */
+function reportServerToolCalls(message: any, emit: (ev: ChatEvent) => void): void {
+  for (const call of flattenServerCalls(message)) {
+    const label = call.kind === 'read_link' || call.kind === 'open_page' ? 'web_fetch' : 'web_search';
+    const args = JSON.stringify(
+      call.queries?.length ? { queries: call.queries } : { url: call.url ?? call.page?.url ?? '' },
+    );
+    emit({ type: 'tool_call', name: 'deepseek_' + (call.kind === 'search' ? 'web_search' : call.kind), args });
+    const lines: string[] = [];
+    if (call.queries?.length) lines.push('queries: ' + call.queries.join(' | '));
+    if (call.page?.url) lines.push('page: ' + call.page.url + (call.page?.title ? ' — ' + call.page.title : ''));
+    for (const s of call.sources ?? []) {
+      lines.push('- ' + (s?.title ?? '') + '\n  ' + (s?.url ?? '') + (s?.snippet ? '\n  ' + String(s.snippet).replace(/\s+/g, ' ').slice(0, 220) : ''));
+    }
+    if (call.status === 'failed') lines.push('failed' + (call.error?.code ? ': ' + call.error.code : ''));
+    emit({ type: 'tool_result', name: 'deepseek_' + (call.kind === 'search' ? 'web_search' : call.kind), text: lines.join('\n') || '(无结果)' });
+  }
+}
+
+/** 把本轮引用记进 state.searchSources，页面/下次会话可以读到。 */
+function rememberSources(items: Array<{ url: string; title: string }>): void {
+  const g = globalThis as any;
+  g.state ??= {};
+  g.state.searchSources ??= { at: Date.now(), limit: 24, items: [] };
+  const bucket = g.state.searchSources;
+  bucket.at = Date.now();
+  for (const it of items) {
+    if (bucket.items.some((x: any) => x.url === it.url)) continue;
+    bucket.items.push({ ...it, site: null, query: null });
+  }
+  if (bucket.items.length > bucket.limit) bucket.items = bucket.items.slice(-bucket.limit);
+}
+
+/** 修掉损坏的上下文：孤立的 tool 消息、没有回应的 tool_calls（DeepSeek 会 400）。 */
+function sanitizeMessages(messages: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  let pending: string[] = [];
+  const closePending = () => {
+    if (!pending.length) return;
+    const prev = out[out.length - 1];
+    if (prev?.role === 'assistant') {
+      delete prev.tool_calls;
+      if (!prev.content) out.pop();
+    }
+    pending = [];
+  };
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'tool') {
+      const id = String(m.tool_call_id ?? '');
+      if (pending.includes(id)) {
+        pending = pending.filter((x) => x !== id);
+        out.push(m);
+      }
+      continue;
+    }
+    closePending();
+    out.push(m);
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      pending = m.tool_calls.map((c: any) => String(c?.id ?? '')).filter(Boolean);
+    }
+  }
+  closePending();
+  return out;
+}
+
+/**
+ * 本轮进行中的「注入」信箱：用户在处理中继续打字并回车，语义是
+ * 「注入当前轮」—— 不新建对话，而是在下一个 step 之前塞进上下文。
+ * key 是 ask 的轮次 id；只有正在跑的那一轮会被投递。
+ */
+const injectMailbox: { box: string[]; id: string } = { box: [], id: '' };
+
+/** /api/inject 调用：把一条用户消息排进当前轮。没有在跑就返回 false。 */
+export function inject(text: string): boolean {
+  const t = String(text ?? '').trim();
+  if (!t) return false;
+  if (!injectMailbox.id) return false;
+  injectMailbox.box.push(t);
+  return true;
+}
+
+/** 当前是否有可注入的轮次。 */
+export function canInject(): boolean {
+  return !!injectMailbox.id;
+}
+
 /**
  * 跑一轮对话。
  *
@@ -35,10 +148,38 @@ export interface ChatTurn {
  * ask(input, { onEvent, turn })    -> 把事件也记进已有的 turn
  */
 export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatTurn } = {}): Promise<any> {
-  const { state, host } = globalThis as any;
+  const { state } = globalThis as any;
+
+  // 卡死自愈：上一轮如果因为上游 hang 住/异常而留下 asking=true，
+  // 超过 ASK_DEADLINE_MS 仍然 busy 就认为它是僵尸，强制复位（记一笔日志）。
   if (state.asking) {
-    throw new Error('agent is busy: ask() is already running (nested/reentrant call rejected)');
+    const since = Number(state.askingSince ?? 0);
+    const stuck = since && Date.now() - since > ASK_DEADLINE_MS;
+    if (!stuck) {
+      throw new Error('agent is busy: ask() is already running (nested/reentrant call rejected)');
+    }
+    state.askingStuckReset = { at: Date.now(), since };
+    state.asking = false;
+    state.abort = null;
   }
+  state.asking = true;
+  state.askingSince = Date.now();
+  // 登记注入信箱：本轮进行中可被 /api/inject 投递
+  const runId = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  injectMailbox.id = runId;
+  injectMailbox.box = [];
+
+  /** 本轮的中止开关：/api/stop 会置位，循环里每一步都检查。 */
+  const ctrl = { aborted: false, reason: '' };
+  state.abort = ctrl;
+  const abortAc = new AbortController();
+  const checkAbort = () => {
+    if (!ctrl.aborted) return false;
+    if (!abortAc.signal.aborted) abortAc.abort();
+    state.aborted = { at: Date.now(), reason: ctrl.reason || 'stopped by user' };
+    emit({ type: 'aborted', text: ctrl.reason || '已手动停止' });
+    return true;
+  };
 
   const onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : null;
   const turn: ChatTurn =
@@ -55,20 +196,38 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
     }
   };
 
-  state.asking = true;
+  const startedAt = Date.now();
+  const history = sanitizeMessages(state.messages ?? []);
+  state.messages = history;
   try {
-    state.messages ??= [];
-
     const system: ChatMessage = { role: 'system', content: getSystemPrompt() };
-    if (state.messages[0]?.role === 'system') state.messages[0] = system;
-    else state.messages.unshift(system);
+    if (history[0]?.role === 'system') history[0] = system;
+    else history.unshift(system);
 
-    state.messages.push({ role: 'user', content: input });
+    history.push({ role: 'user', content: input });
 
     for (;;) {
       let message: ChatMessage;
+      let serverSearch = false;
+      if (Date.now() - startedAt > ASK_DEADLINE_MS) {
+        emit({ type: 'error', text: `本轮超过 ${Math.round(ASK_DEADLINE_MS / 1000)}s 上限，已中止` });
+        break;
+      }
+      // 排空注入信箱：用户在处理中回车发的消息，在这里进上下文（下一个 step 就读到）
+      while (injectMailbox.box.length) {
+        const extra = injectMailbox.box.shift() as string;
+        history.push({ role: 'user', content: extra });
+        emit({ type: 'injected', text: extra });
+      }
       try {
-        message = await host.llm.complete(state.messages, tools);
+        const mode = searchMode();
+        const out = await complete(history, toolsForMode(mode), {
+          mode: mode === 'server' ? 'server' : 'plain',
+          timeoutMs: LLM_TIMEOUT_MS,
+          signal: abortAc.signal,
+        });
+        message = out.message;
+        serverSearch = out.serverSearch;
       } catch (error) {
         const text = String((error as Error)?.message ?? error);
         emit({ type: 'error', text });
@@ -76,10 +235,30 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
         break;
       }
 
-      state.messages.push(message);
+      // 服务端搜索：模型自己联网，这里是它的搜索步骤与来源（客户端不执行任何工具）
+      if (serverSearch) reportServerToolCalls(message, emit);
+
+      history.push(message);
+      if (serverSearch) {
+        const cites = messageCitations(message);
+        if (cites.length) {
+          emit({ type: 'sources', sources: cites });
+          rememberSources(cites);
+        }
+      }
       if (message.content) {
         console.log(`\nassistant> ${message.content}`);
         emit({ type: 'assistant', text: String(message.content) });
+      }
+
+      // 中止检查放在「已经 emit 过 assistant 文本」之后：
+      // 模型刚返回的内容必须留给用户看到，不能因为点了停止就整段丢掉。
+      if (checkAbort()) {
+        // 若还有没回应的 tool_calls，补上 tool 消息，保持上下文合法。
+        for (const call of message.tool_calls ?? []) {
+          history.push({ role: 'tool', tool_call_id: call?.id, content: '(stopped by user — tool not executed)' });
+        }
+        break;
       }
 
       if (!message.tool_calls?.length) break;
@@ -87,6 +266,12 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
       for (const call of message.tool_calls) {
         const name = call?.function?.name ?? 'unknown';
         const args = String(call?.function?.arguments ?? '{}');
+        // 中止时也必须给每个 tool_call 补一条 tool 回应，
+        // 否则 history 里留下没有回应的 tool_calls，下一轮 DeepSeek 直接 400。
+        if (checkAbort()) {
+          history.push({ role: 'tool', tool_call_id: call?.id, content: '(stopped by user — tool not executed)' });
+          continue;
+        }
         emit({ type: 'tool_call', name, args });
         console.log(`  -> ${name} ${args}`);
 
@@ -98,11 +283,17 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
           console.error(`  <- ${result}`);
         }
         emit({ type: 'tool_result', name, text: result });
-        state.messages.push({ role: 'tool', tool_call_id: call?.id, content: result });
+        history.push({ role: 'tool', tool_call_id: call?.id, content: result });
       }
+      if (ctrl.aborted) break;
     }
   } finally {
+    // 兜底：不管怎么退出，落盘前都把 context 修成合法形状（tool_calls ↔ tool 一一对应）。
+    state.messages = sanitizeMessages(history);
     state.asking = false;
+    state.askingSince = 0;
+    if (injectMailbox.id === runId) { injectMailbox.id = ''; injectMailbox.box = []; }
+    if (state.abort === ctrl) state.abort = null;
   }
 
   // 本轮 assistant 说过的所有话拼成 content（工具日志不进 content，在 steps 里）
@@ -110,7 +301,8 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
     .filter((s) => s.type === 'assistant' && s.text)
     .map((s) => s.text as string)
     .join('\n\n');
-  turn.content = text || '(无内容)';
+  if (ctrl.aborted) turn.aborted = true;
+  turn.content = text || (ctrl.aborted ? '(已停止)' : '(无内容)');
 
   if (!opts.turn) return onEvent ? turn : turn.content;
   return turn;

@@ -24,6 +24,12 @@ reload 失败会回滚到旧模块图并返回错误，旧版本继续可用。�
 
 工具：
 - list_files / read_file / write_file / delete_file：读写工作区文件。
+- web_search(query, count?, need_content?, ori_question?)：联网搜索（DeepSeek Search API）。
+  任何时效性信息、发布/版本、文档、价格、你不确定的事实，都应该先搜再答，不要凭记忆猜。
+  支持算子：site:github.com、-site:example.com、"精确短语"、-排除词、lang:zh,en、after:2025、before:2026，
+  多个 site: 用 OR 连。查询要短而具体，宁可多搜几次也不要一次写很长。
+- web_fetch(url)：抓一个网页取 markdown 正文。搜索摘要不够用、或用户直接给了链接时用它，正文可能很长，按需读取。
+  也可以直接把搜到的结果来源写进回答里（用 markdown 链接），这能让人核对。
 - run(code)：在当前运行时执行 async 函数体。作用域：loader、fs、state、load(pathOrUrl)、reload(pathOrUrl)、log(...args)。用 return 返回可 JSON 化的值；console.log/info/warn/error 和 log 的输出会随结果一起回传。
   fs 是 Workspace 对象，方法有 list()、read(path)、write(path, content)、delete(path)、url(path)、root；它不是 node:fs，需要的话在 run 里 import('node:fs/promises') 配 fs.root 用。
 

@@ -22,10 +22,25 @@
  *   POST /api/reset           清空当前会话
  *   GET  /api/health, /api/stats
  *   POST /api/save            立刻落盘会话历史（平时是防抖自动落）
+ *   POST /api/stop            停止当前这一轮（置 state.abort）
+ *   GET  /api/settings        读取输入区配置（含 defaults / bounds）
+ *   POST /api/settings        改配置（{settings:{...}} 或直接 {...}）
+ *   POST /api/settings/reset  恢复默认配置
  *
  * 导出契约：handle(req, res) -> Promise<void>
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** 工作区根目录（/api/files 列文件用）。 */
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/** req.url -> URL（带 query）。 */
+function parseUrl(req: IncomingMessage): URL {
+  return new URL(req.url || '/', 'http://127.0.0.1');
+}
 import * as pageMod from './page.ts';
 import * as chatsMod from './chats.ts';
 import * as persist from './persist.ts';
@@ -52,6 +67,27 @@ function dropConv(id: string): void {
   if (g.state?.conv) delete g.state.conv[id];
 }
 
+/** 递归列出工作区文件（相对路径），跳过 node_modules / .git / 隐藏目录。 */
+async function listWorkspaceFiles(): Promise<string[]> {
+  const out: string[] = [];
+  const skip = new Set(['node_modules', '.git', '.cache', 'dist', 'build']);
+  async function walk(rel: string, depth: number) {
+    if (depth > 4 || out.length > 400) return;
+    let entries: any[];
+    try { entries = await fs.readdir(path.join(ROOT, rel), { withFileTypes: true }); }
+    catch { return; }
+    for (const e of entries) {
+      const name = String(e.name);
+      if (name.startsWith('.') || skip.has(name)) continue;
+      const r = rel ? rel + '/' + name : name;
+      if (e.isDirectory?.()) await walk(r, depth + 1);
+      else if (e.isFile?.()) out.push('/' + r);
+    }
+  }
+  await walk('', 0);
+  return out.sort();
+}
+
 async function readJson(req: IncomingMessage): Promise<any> {
   const chunks: Buffer[] = [];
   for await (const c of req) chunks.push(c as Buffer);
@@ -62,6 +98,59 @@ async function readJson(req: IncomingMessage): Promise<any> {
   } catch {
     return {};
   }
+}
+
+/** 页面设置：状态存在 state.settings，随 persist 一起落盘。 */
+const SETTINGS_DEFAULTS = {
+  sendOnEnter: true,      // Enter 发送（false = Ctrl/Cmd+Enter 发送）
+  maxChars: 8000,         // 输入上限
+  maxInputHeight: 220,    // 输入框最大高度 px
+  queueWhileBusy: true,   // 处理中允许排队
+  autoStop: false,        // 切会话时自动停止当前生成
+  showCount: true,        // 显示字数计数
+  showHint: true,         // 显示快捷键提示行
+  autoFocus: true,        // 发送结束后焦点回到输入框
+  fontPx: 15,             // 输入框字号
+  showToolCalls: true,    // 渲染工具卡
+  webSearch: 'auto',      // 'auto' | 'server' | 'off' 联网搜索模式
+};
+
+const SETTINGS_BOUNDS: Record<string, [number, number]> = {
+  maxChars: [500, 200000],
+  maxInputHeight: [80, 600],
+  fontPx: [12, 20],
+};
+
+function settingsStore(): Record<string, unknown> {
+  g.state ??= {};
+  const cur = (g.state.settings ??= {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(SETTINGS_DEFAULTS)) {
+    if (cur[k] === undefined) cur[k] = v;
+  }
+  return cur;
+}
+
+/** 把任意输入洗成合法 settings（未知键丢弃、数值夹在区间内）。 */
+function sanitizeSettings(patch: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, def] of Object.entries(SETTINGS_DEFAULTS)) {
+    if (!patch || !(k in patch)) continue;
+    const raw = patch[k];
+    if (k === 'webSearch') {
+      const v = String(raw);
+      if (v === 'auto' || v === 'server' || v === 'off') out[k] = v;
+      continue;
+    }
+    if (typeof def === 'boolean') {
+      out[k] = raw === true || raw === 'true' || raw === 1;
+    } else if (typeof def === 'number') {
+      const n = Math.round(Number(raw));
+      if (!Number.isFinite(n)) continue;
+      const [lo, hi] = SETTINGS_BOUNDS[k] ?? [0, 1e9];
+      out[k] = Math.min(hi, Math.max(lo, n));
+    }
+  }
+  return out;
 }
 
 const json = (res: ServerResponse, status: number, body: unknown) => {
@@ -97,6 +186,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       serverStartedAt: g.appServer?.startedAt ?? null,
       busy: busy.value,
       busyChat: busy.chat,
+      canStop: typeof g.state?.abort === 'object' && g.state.abort !== null,
       mainAskType: typeof main.ask,
       turns: chatsMod.get(chatsMod.store().active)?.turns?.length ?? 0,
       chats: chatsMod.list().length,
@@ -116,7 +206,14 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       busy: busy.value,
       pid: process.pid,
       persist: persist.stats(),
+      settings: settingsStore(),
     });
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/sources') {
+    const bucket = g.state?.searchSources ?? { at: 0, items: [] };
+    json(res, 200, { ok: true, at: bucket.at ?? 0, sources: bucket.items ?? [], webSearch: settingsStore().webSearch });
     return;
   }
 
@@ -169,6 +266,96 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     c.updatedAt = NOW();
     persist.markDirty();
     json(res, 200, { ok: true, chat: { id: c.id, title: c.title }, chats: chatsMod.list() });
+    return;
+  }
+
+  // 工作区文件列表：给输入框里的 @ 引用补全用（只列路径，不读内容）
+  if (method === 'GET' && path === '/api/files') {
+    try {
+      const q = String(parseUrl(req).searchParams.get('q') ?? '').trim().toLowerCase();
+      const all = await listWorkspaceFiles();
+      const hits = q ? all.filter((p) => p.toLowerCase().includes(q)) : all;
+      json(res, 200, { ok: true, files: hits.slice(0, 60), total: all.length });
+    } catch (error) {
+      json(res, 500, { ok: false, error: String((error as Error)?.message ?? error), files: [] });
+    }
+    return;
+  }
+
+  // 把一条用户消息注入「当前正在跑的这一轮」（处理中用户回车默认就是这个语义）
+  if (method === 'POST' && path === '/api/inject') {
+    if (!busy.value) {
+      json(res, 409, { ok: false, error: '当前没有正在处理的轮次', injectable: false });
+      return;
+    }
+    const text = String((await readJson(req))?.message ?? '').trim();
+    if (!text) {
+      json(res, 400, { ok: false, error: 'message 不能为空' });
+      return;
+    }
+    try {
+      const main = await mainHandle();
+      const ok = typeof main.inject === 'function' ? main.inject(text) : false;
+      if (!ok) {
+        json(res, 409, { ok: false, error: '这一轮暂不可注入（可能正处于模型调用中）', injectable: false });
+        return;
+      }
+      // 也把这条 user 消息记进会话历史，刷新页面能看到自己说过的话
+      const chat = chatsMod.get(busy.chat);
+      if (chat && Array.isArray(chat.turns)) {
+        chat.turns.push({ role: 'user', content: text, ts: NOW(), steps: [] });
+        chatsMod.touch(chat.id, {});
+        persist.markDirty();
+      }
+      json(res, 200, { ok: true, injected: true, chat: busy.chat });
+    } catch (error) {
+      json(res, 500, { ok: false, error: String((error as Error)?.message ?? error) });
+    }
+    return;
+  }
+
+  // 停止当前这一轮：置位 state.abort，/agent/main.ts 的循环会在下一步检查并跳出
+  if (method === 'POST' && path === '/api/stop') {
+    const ctrl = g.state?.abort;
+    if (!busy.value) {
+      json(res, 200, { ok: true, stopped: false, note: '当前没有正在处理的请求' });
+      return;
+    }
+    const reason = String((await readJson(req))?.reason ?? '').trim() || '用户手动停止';
+    if (ctrl && typeof ctrl === 'object') {
+      ctrl.aborted = true;
+      ctrl.reason = reason;
+    } else {
+      g.state ??= {};
+      g.state.aborted = { at: Date.now(), reason };
+    }
+    json(res, 200, { ok: true, stopped: true, reason, chat: busy.chat });
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/settings') {
+    json(res, 200, { ok: true, settings: settingsStore(), defaults: SETTINGS_DEFAULTS, bounds: SETTINGS_BOUNDS });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/settings') {
+    const body = await readJson(req);
+    const patch = sanitizeSettings(body?.settings ?? body);
+    const cur = settingsStore();
+    const before = JSON.stringify(cur);
+    Object.assign(cur, patch);
+    if (JSON.stringify(cur) !== before) persist.markDirty();
+    json(res, 200, { ok: true, settings: cur, applied: Object.keys(patch) });
+    return;
+  }
+
+  // 恢复默认设置
+  if (method === 'POST' && path === '/api/settings/reset') {
+    const cur = settingsStore();
+    for (const k of Object.keys(cur)) delete cur[k];
+    const fresh = settingsStore();
+    persist.markDirty();
+    json(res, 200, { ok: true, settings: fresh });
     return;
   }
 

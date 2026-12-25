@@ -1,4 +1,5 @@
 import { inspect } from 'node:util';
+import { webSearch, webFetch, formatHits, toSources } from './search.ts';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as FunctionConstructor;
 const MAX_TOOL_OUTPUT = 12000;
@@ -73,6 +74,44 @@ export const tools = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description:
+        'Search the live web (DeepSeek Search API) and get ranked results with title/url/summary. ' +
+        'Use it for anything time-sensitive or outside the workspace: news, releases, docs, prices, facts you are unsure about. ' +
+        'Supports query operators: site:github.com, -site:example.com, "exact phrase", -term, lang:zh,en, after:2025, before:2026,' +
+        ' and OR between site: clauses. Keep queries short and specific; run several searches instead of one long one.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'search query (1-10000 chars)' },
+          count: { type: 'integer', description: 'how many results, 1-50 (default 5)' },
+          need_content: { type: 'boolean', description: 'also return page content when true (default false)' },
+          ori_question: { type: 'string', description: "the user's original question, improves query understanding" },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description:
+        'Fetch one web page by URL and return its content as markdown (DeepSeek Fetch API). ' +
+        'Use it after web_search when a snippet is not enough, or when the user pastes a link. ' +
+        'The page may be large; read it selectively.',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string', description: 'http/https URL' } },
+        required: ['url'],
+        additionalProperties: false,
+      },
+    },
+  },
 ];
 
 const paint = (text: string, code: string) => (process.stdout.isTTY ? `\x1b[${code}m${text}\x1b[0m` : text);
@@ -103,6 +142,11 @@ function summarizeCall(name: string, args: Record<string, any>): string {
     return '\n' + String(args.code ?? '').split('\n').map((line) => '    ' + line).join('\n');
   }
   if (name === 'read_file' || name === 'delete_file') return String(args.path ?? '');
+  if (name === 'web_search') {
+    const extra = args.count ? ' (' + args.count + ')' : '';
+    return '"' + String(args.query ?? '').replace(/\s+/g, ' ').slice(0, 120) + '"' + extra;
+  }
+  if (name === 'web_fetch') return String(args.url ?? '').slice(0, 140);
   return '';
 }
 
@@ -144,6 +188,21 @@ async function runCode(code: string): Promise<string> {
   }
 }
 
+/** 把用到的联网来源记进本轮，页面可以据此展示来源列表。 */
+function rememberSearch(query: string | undefined, sources: Array<{ title: string; url: string; site?: string | null }>): void {
+  const g = globalThis as any;
+  g.state ??= {};
+  g.state.searchSources ??= { at: Date.now(), limit: 24, items: [] as any[] };
+  const bucket = g.state.searchSources;
+  bucket.at = Date.now();
+  for (const s of sources) {
+    if (!s || !s.url) continue;
+    if (bucket.items.some((x: any) => x.url === s.url)) continue;
+    bucket.items.push({ ...s, query: query ?? null });
+  }
+  if (bucket.items.length > bucket.limit) bucket.items = bucket.items.slice(-bucket.limit);
+}
+
 export async function invoke(name: string, rawArgs: string): Promise<string> {
   const { host } = globalThis as any;
   let args: Record<string, any>;
@@ -174,6 +233,25 @@ export async function invoke(name: string, rawArgs: string): Promise<string> {
       case 'run':
         output = await runCode(args.code);
         break;
+      case 'web_search': {
+        const res = await webSearch(args.query, {
+          count: args.count,
+          needContent: args.need_content === true,
+          oriQuestion: args.ori_question,
+        });
+        rememberSearch(res.query, toSources(res));
+        output = formatHits(res, { withContent: args.need_content === true });
+        break;
+      }
+      case 'web_fetch': {
+        const page = await webFetch(args.url);
+        rememberSearch(undefined, [{ title: page.title || page.url, url: page.url, site: null }]);
+        const body = page.content.trim();
+        output =
+          'URL: ' + page.url + '\nTITLE: ' + (page.title || '(无标题)') + '\n\n' +
+          (body.length > MAX_TOOL_OUTPUT ? body.slice(0, MAX_TOOL_OUTPUT) + '\n... (正文过长，已截断)' : body || '(页面没有可提取的正文)');
+        break;
+      }
       default:
         output = `Error: unknown tool ${name}`;
     }
