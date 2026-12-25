@@ -175,6 +175,8 @@ export const STYLE = `
                  flex:0 0 auto}
   #cmds .c .desc{font-size:12px;color:#5d5d5d;flex:1;min-width:0;white-space:nowrap;overflow:hidden;
                  text-overflow:ellipsis}
+  #cmds .hintrow{font:11px/1.4 ui-sans-serif,system-ui,sans-serif;color:#8f8f8f;padding:4px 10px 6px;
+                  border-bottom:1px solid #f0f0f0;margin-bottom:4px}
   #cmds .c .arg{font:11.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#8f8f8f;flex:0 0 auto}
   #hint{max-width:min(900px,100%);margin:7px auto 0;display:flex;align-items:center;gap:10px;
         font:11.5px/1.4 ui-sans-serif,system-ui,sans-serif;color:#8f8f8f}
@@ -208,6 +210,8 @@ export const STYLE = `
   #cfgbar .opt:hover{color:#0d0d0d;border-color:#e5e5e5;background:#f4f4f4}
   #cfgbar .opt.open{color:#0d0d0d;border-color:#d9d9d9;background:#f4f4f4}
   #cfgbar .stat.offnote{color:#9a6700}
+  #cfgbar .stat.cwdbadge{color:#0d0d0d;font-weight:600}
+  #cfgbar .stat.cwdbadge::before{content:'📁 ';}
   /* popover：绝对定位浮在配置条上方，不撑高输入区 */
   #cfgbar{position:relative}
   #cfgbar .cfgpop{position:absolute;right:0;bottom:100%;margin-bottom:6px;z-index:40;
@@ -255,12 +259,14 @@ export const STYLE = `
                      padding:2px 8px;font:11.5px/1.4 inherit;cursor:pointer}
   #queued .qi button:hover{background:#ececec;color:#0d0d0d}
   /* ---------- 设置面板 ---------- */
-  #gear{position:absolute;top:14px;right:14px;width:30px;height:30px;border-radius:10px;border:1px solid #ececec;
-        background:#fff;color:#5d5d5d;cursor:pointer;font-size:15px;line-height:1;display:grid;place-items:center;
-        box-shadow:0 1px 2px #0d0d0d0a}
+  #gear{position:absolute;top:10px;right:18px;width:28px;height:28px;border-radius:9px;
+        border:1px solid #ececec;background:#fff;color:#5d5d5d;cursor:pointer;font-size:14px;line-height:1;
+        display:grid;place-items:center;box-shadow:0 1px 2px #0d0d0d0a;z-index:31}
   #gear:hover{background:#f4f4f4;color:#0d0d0d;border-color:#d9d9d9}
   #gear.on{background:#f4f4f4;border-color:#c9c9c9;color:#0d0d0d}
-  #panel{position:absolute;top:52px;right:18px;width:300px;max-height:min(70vh,460px);overflow-y:auto;
+  /* 面板向上展开：composer 在页面底部，向下弹会掉出视口 */
+  #panel{position:absolute;bottom:100%;right:18px;margin-bottom:8px;width:300px;
+         max-height:min(60vh,440px);overflow-y:auto;
          background:#fff;border:1px solid #ececec;border-radius:16px;box-shadow:0 12px 34px #0d0d0d1f;
          padding:12px;display:none;z-index:30}
   #panel.on{display:block}
@@ -574,7 +580,7 @@ function renderChats(){
     x.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (busy && c.id === activeId) return;
-      await fetch('/api/chats/delete', {method:'POST', headers:{'content-type':'application/json'},
+      await fetch(API + '/api/chats/delete', {method:'POST', headers:{'content-type':'application/json'},
         body: JSON.stringify({id: c.id})});
       await refreshHistory(true);
     });
@@ -586,7 +592,7 @@ function renderChats(){
 
 async function refreshChatList(){
   try {
-    const r = await fetch('/api/chats');
+    const r = await fetch(API + '/api/chats');
     if (!r.ok) return;
     const d = await r.json();
     chats = d.chats || [];
@@ -607,7 +613,7 @@ function paintTurns(turns){
 async function refreshHistory(keep){
   try {
     const q = activeId ? ('?chat=' + encodeURIComponent(activeId)) : '';
-    const r = await fetch('/api/history' + q);
+    const r = await fetch(API + '/api/history' + q);
     if (!r.ok) return;
     const h = await r.json();
     chats = h.chats || [];
@@ -619,6 +625,28 @@ async function refreshHistory(keep){
   } catch (e) { /* 历史加载失败不影响聊天 */ }
 }
 
+/* ---------- 前端路由：/chat/<id> ---------- */
+/** 当前 URL 里带的会话 id（<base>/chat/<id> -> <id>），没有就 null。 */
+function routeChatId(){
+  const b = (typeof window.__BASE === 'string' ? window.__BASE : '').replace(/\\/+$/, '');
+  let p = location.pathname;
+  if (b && p.startsWith(b)) p = p.slice(b.length);
+  const m = /^\\/chat\\/([A-Za-z0-9_-]+)\\/?$/.exec(p);
+  return m ? m[1] : null;
+}
+
+/** 把当前会话写进地址栏（replace：切会话不产生一堆历史条目）。 */
+function syncRoute(replace){
+  const b = (typeof window.__BASE === 'string' ? window.__BASE : '').replace(/\\/+$/, '');
+  if (!activeId) return;
+  const want = b + '/chat/' + encodeURIComponent(activeId);
+  if (location.pathname === want) return;
+  try {
+    if (replace) history.replaceState({chat: activeId}, '', want);
+    else history.pushState({chat: activeId}, '', want);
+  } catch (e) { /* 某些环境不允许改 URL，忽略 */ }
+}
+
 async function selectChat(id){
   if (busy && CFG.autoStop) { await stopGeneration(); }
   if (busy || id === activeId) return;
@@ -626,11 +654,12 @@ async function selectChat(id){
   activeId = id;
   renderChats();
   await refreshHistory(false);
+  syncRoute(false);
 }
 
 async function newChat(){
   if (busy) return;
-  const r = await fetch('/api/chats', {method:'POST'});
+  const r = await fetch(API + '/api/chats', {method:'POST'});
   if (!r.ok) return;
   const d = await r.json();
   activeId = d.chat && d.chat.id;
@@ -638,6 +667,7 @@ async function newChat(){
   queue = []; renderQueue();
   await refreshHistory(true);
   restoreDraft();
+  syncRoute(false);
   input.focus();
 }
 
@@ -653,7 +683,7 @@ async function sendMessage(text){
   let chatAtSend = activeId;
   try {
     liveAbort = new AbortController();
-    const res = await fetch('/api/chat', {
+    const res = await fetch(API + '/api/chat', {
       method: 'POST',
       headers: {'content-type': 'application/json'},
       body: JSON.stringify({ message: text, chat: activeId }),
@@ -827,13 +857,13 @@ function saveSettings(patch){
   const body = JSON.stringify({settings: Object.assign({}, CFG, patch)});
   Object.assign(CFG, patch);
   applySettings();
-  return fetch('/api/settings', {method:'POST', headers:{'content-type':'application/json'}, body})
+  return fetch(API + '/api/settings', {method:'POST', headers:{'content-type':'application/json'}, body})
     .catch(() => {});
 }
 
 async function loadSettings(){
   try {
-    const r = await fetch('/api/settings');
+    const r = await fetch(API + '/api/settings');
     if (!r.ok) return;
     const d = await r.json();
     if (d && d.settings) CFG = Object.assign({}, CFG, d.settings);
@@ -906,6 +936,25 @@ function chip(cls, label, value, title){
 /** 输入框内的配置条：点一下直接改设置（不用开 ⚙ 面板）。 */
 /** 惰性取节点：renderMeta 在脚本靠前就可能被调用，不能依赖声明顺序。 */
 let cfgBarOpen = false;   // 选项 popover 是否展开（默认隐形）
+let cwdPath = '~';        // 当前工作目录（真实绝对路径；~ = $HOME）
+let cwdShown = '~';       // 显示用：$HOME 显示成 ~，$HOME 下显示成 ~/x
+
+/** 记下新的 cwd 并刷新显示。p 是真实路径；shown 是后端算好的显示串。 */
+function applyCwd(p, shown){
+  cwdPath = p || '';
+  cwdShown = shown || p || '~';
+  if (typeof renderCfgBar === 'function') renderCfgBar();
+}
+
+/** 启动时拉一次 cwd（页面刷新后恢复显示）。 */
+async function loadCwd(){
+  try {
+    const r = await fetch(API + '/api/cwd');
+    const d = await r.json();
+    if (d) { if (d.cwd) cwdPath = d.cwd; if (d.shown) cwdShown = d.shown; }
+  } catch (e) { /* 读不到就用默认 */ }
+  if (typeof renderCfgBar === 'function') renderCfgBar();
+}
 function cfgBarNode(){ return document.getElementById('cfgbar'); }
 const CFG_TOGGLES = [
   { key: 'sendOnEnter',    label: 'Enter 发送', on: 'Enter 发送', off: 'Ctrl+Enter 发送', title: '开启后按 Enter 直接发送，Shift+Enter 换行' },
@@ -929,6 +978,17 @@ function renderCfgBar(){
   // 只有「不等于默认值」的开关才上色（用户主动改过的才值得被看见）。
   const cur = chats.find(c => c.id === activeId);
   const offs = CFG_TOGGLES.filter(t => cfgToggleOn(t) !== cfgDefaultOf(t));
+
+  // 当前工作目录（/cd 改它）：常显；$HOME 显示成 ~
+  {
+    const w = document.createElement('span');
+    w.className = 'stat cwdbadge' + (cwdShown === '~' ? ' at-home' : '');
+    w.title = ['当前工作目录（/cd 切换）—— fs 的相对路径按它解析',
+      '绝对路径：' + cwdPath,
+      (cwdShown === '~' ? '~ 就是 $HOME' : '')].filter(Boolean).join(' · ');
+    w.textContent = 'cwd ' + cwdShown;
+    cfgBarEl.appendChild(w);
+  }
 
   // 左侧：信息（turns / 上下文），浅灰纯文字，不是 chip
   const st = document.createElement('span');
@@ -1054,7 +1114,7 @@ async function injectNow(text){
   const had = input.value;
   input.value = ''; drafts.delete(activeId); autosize(); updateCount();
   try {
-    const r = await fetch('/api/inject', {
+    const r = await fetch(API + '/api/inject', {
       method: 'POST', headers: {'content-type': 'application/json'},
       body: JSON.stringify({ message: text }),
     });
@@ -1105,8 +1165,11 @@ const stopBtn = document.getElementById('stop');
 let cmdList = [];          // 当前候选
 let cmdSel = 0;
 
-/** 把 "/name arg  rest" 解析成 [full, name, rest]；不是命令返回 null。 */
-const CMD_RE = new RegExp('^/([a-zA-Z]*)(?:' + String.fromCharCode(92) + 's([^])*)?$');
+/** "/name arg rest" -> [full, name, rest]；rest 是整段参数（不是最后一个字符）。 */
+const BS_RE = String.fromCharCode(92);
+// 注意：这里必须用 BS_RE 拼而不是写字面反斜杠 ——
+// SCRIPT 是模板字符串，写 \\s 会退化成 \s，在 JS 字符串里变成 's'，正则就废了。
+const CMD_RE = new RegExp('^/([a-zA-Z]+)(?:' + BS_RE + 's+([' + BS_RE + 's' + BS_RE + 'S]*))?$');
 function parseCmd(text){
   const m = CMD_RE.exec(text);
   return m ? [m[0], m[1], m[2] || ''] : null;
@@ -1117,7 +1180,7 @@ const COMMANDS = [
   { name: '/clear', arg: '', desc: '清空当前会话（turns + 上下文）',
     run: async () => {
       if (busy) return sysNote('正在处理中，先停止再清空');
-      await fetch('/api/reset', {method:'POST', headers:{'content-type':'application/json'},
+      await fetch(API + '/api/reset', {method:'POST', headers:{'content-type':'application/json'},
         body: JSON.stringify({chat: activeId})});
       await refreshHistory(false);
       sysNote('当前会话已清空');
@@ -1126,7 +1189,7 @@ const COMMANDS = [
     run: async (rest) => {
       const title = rest.trim();
       if (!title) return sysNote('用法：/rename 新标题');
-      const r = await fetch('/api/rename', {method:'POST', headers:{'content-type':'application/json'},
+      const r = await fetch(API + '/api/rename', {method:'POST', headers:{'content-type':'application/json'},
         body: JSON.stringify({id: activeId, title})});
       if (r.ok) { const d = await r.json(); titleEl.textContent = d.chat.title; }
       await refreshChatList();
@@ -1138,9 +1201,28 @@ const COMMANDS = [
       if (!sentHistory.length) return sysNote('还没有可重试的消息');
       sendMessage(sentHistory[sentHistory.length - 1]);
     } },
+  { name: '/cd', arg: '<目录>', desc: '切换工作目录（不带参数回 ~ 工作区根）',
+    run: async (rest) => {
+      const dir = (rest || '').trim();
+      // 不带参数 = 回到 ~（工作区根），这是默认路径
+      if (!dir) {
+        const r0 = await fetch(API + '/api/cd', {method:'POST', headers:{'content-type':'application/json'},
+          body: JSON.stringify({path: '~'})});
+        const d0 = await r0.json().catch(() => ({}));
+        if (!d0.ok) return sysNote(d0.error || '切换失败');
+        applyCwd(d0.cwd, d0.shown);
+        return sysNote('已回到 ~ ：' + (d0.shown || d0.cwd));
+      }
+      const r = await fetch(API + '/api/cd', {method:'POST', headers:{'content-type':'application/json'},
+        body: JSON.stringify({path: dir})});
+      const d = await r.json().catch(() => ({}));
+      if (!d.ok) return sysNote(d.error || '切换失败');
+      applyCwd(d.cwd, d.shown);
+      sysNote('已切换到 ' + (d.shown || d.cwd));
+    } },
   { name: '/save', arg: '', desc: '立即把会话历史落盘',
     run: async () => {
-      const r = await fetch('/api/save', {method:'POST'});
+      const r = await fetch(API + '/api/save', {method:'POST'});
       const d = await r.json().catch(() => ({}));
       sysNote(d.ok ? '已落盘' : '落盘失败');
     } },
@@ -1185,7 +1267,7 @@ async function stopGeneration(){
   stopping = true;
   markStopping(true);
   try {
-    await fetch('/api/stop', {method:'POST', headers:{'content-type':'application/json'},
+    await fetch(API + '/api/stop', {method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({reason: '用户手动停止'})});
   } catch (e) { /* 忽略：流也会自然结束 */ }
   // 服务端循环在下一步检查 ctrl.aborted 后就会 break 并 end() 流。
@@ -1224,33 +1306,40 @@ function renderCmds(){
   });
   cmdsEl.classList.add('on');
 }
-function hideCmds(){ cmdsEl.classList.remove('on'); cmdList = []; atHits = []; }
+function hideCmds(){ cmdsEl.classList.remove('on'); cmdList = []; atHits = []; cdHits = []; }
 
 /* ---------- @ 文件引用补全 ---------- */
 let atToken = null;        // 当前正在补全的 @ 片段（起点下标 + 已输内容）
 let atHits = [];
 let atSel = 0;
 let atSeq = 0;             // 防止旧请求覆盖新结果
+let atHint = '';           // 候选菜单顶部那句提示（这个列表是相对哪儿算的）
 
 /** 光标前的 @xxx（@ 前面不能是单词字符，数字/字母都算词）。 */
 function findAtToken(){
   const pos = input.selectionStart ?? input.value.length;
   const before = input.value.slice(0, pos);
-  const m = /(^|[^\w@])@([\w./-]*)$/.exec(before);
+  const BS = String.fromCharCode(92);
+  const m = new RegExp('(^|[^' + BS + 'w@])@([' + BS + 'w./~-]*)$').exec(before);
   if (!m) return null;
   return { start: pos - (m[2].length + 1), query: m[2], end: pos };
 }
 
+/**
+ * @ 的路径补全 —— 和 /cd 用同一套语义（相对 cwd，'/' 从根开始，'~' 回工作区根）。
+ * 目录可以一直往里走，文件选中就填成完整路径。
+ */
 async function refreshAtMenu(){
   const tok = findAtToken();
   if (!tok) { atToken = null; if (cmdList.length === 0) hideCmds(); return; }
   atToken = tok;
   const seq = ++atSeq;
   try {
-    const r = await fetch('/api/files?q=' + encodeURIComponent(tok.query));
+    const r = await fetch(API + '/api/files?q=' + encodeURIComponent(tok.query));
     const d = await r.json();
     if (seq !== atSeq) return;                 // 已被更新的输入取代
-    atHits = (d.files || []).slice(0, 40);
+    atHits = (d.items || []).slice(0, 40);
+    atHint = d.hint || '';
     if (!atHits.length) { hideCmds(); return; }
     atSel = 0;
     renderAtMenu();
@@ -1259,11 +1348,21 @@ async function refreshAtMenu(){
 
 function renderAtMenu(){
   cmdsEl.innerHTML = '';
-  atHits.forEach((p, i) => {
+  if (atHint) {
+    const h = document.createElement('div');
+    h.className = 'hintrow';
+    h.textContent = atHint;
+    cmdsEl.appendChild(h);
+  }
+  atHits.forEach((it, i) => {
     const row = document.createElement('div');
     row.className = 'c' + (i === atSel ? ' sel' : '');
-    const n = document.createElement('span'); n.className = 'name'; n.textContent = p;
-    const d = document.createElement('span'); d.className = 'desc'; d.textContent = '文件';
+    const n = document.createElement('span'); n.className = 'name';
+    // 显示相对 cwd 的短路径（rel）；没有就退回完整路径
+    n.textContent = (it.rel || it.path) + (it.dir ? '/' : '');
+    n.title = it.path;
+    const d = document.createElement('span'); d.className = 'desc';
+    d.textContent = it.dir ? '目录' : '文件';
     row.appendChild(n); row.appendChild(d);
     row.addEventListener('mousedown', (e) => { e.preventDefault(); atSel = i; acceptAt(); });
     cmdsEl.appendChild(row);
@@ -1271,18 +1370,104 @@ function renderAtMenu(){
   cmdsEl.classList.add('on');
 }
 
-/** 用选中的路径替换掉 @ 片段（发送时会被 agent 当作要读的文件）。 */
+/**
+ * 选中一项：
+ *   目录 -> 继续往下走（把 @ 片段换成 目录 + '/'，再拉下一层）
+ *   文件 -> 填完整路径，等用户继续打字/发送
+ */
 function acceptAt(){
-  const p = atHits[atSel];
-  if (!p || !atToken) return false;
+  const it = atHits[atSel];
+  if (!it || !atToken) return false;
   const v = input.value;
-  const next = v.slice(0, atToken.start) + '@' + p + ' ' + v.slice(atToken.end);
+  // 补全写**显示用路径**（rel：和你输入的形式一致 —— 相对就写相对，~/ 就写 ~/，绝对就写绝对）
+  const shown = (it.rel || it.path);
+  const path = shown + (it.dir ? '/' : ' ');
+  const next = v.slice(0, atToken.start) + '@' + path + (it.dir ? '' : v.slice(atToken.end));
   input.value = next;
-  const pos = atToken.start + p.length + 2;
+  const pos = atToken.start + 1 + path.length;
   input.setSelectionRange(pos, pos);
-  atToken = null; atHits = [];
+  if (it.dir) {
+    atToken = { start: atToken.start, query: shown + '/', end: pos };
+    refreshAtMenu();                  // 进目录：接着列下一层（query 用同样的形式）
+  } else {
+    atToken = null; atHits = [];
+    hideCmds();
+  }
+  autosize(); updateCount(); saveDraft();
+  return true;
+}
+
+/* ---------- /cd 目录预览（和 @ 同一套路径逻辑，只是只列目录） ---------- */
+let cdHits = [];           // 候选目录（{path,name}）
+let cdSel = 0;
+let cdSeq = 0;
+let cdHint = '';
+
+/** 输入是 "/cd xxx" 时返回 xxx（不含 /cd 前缀），否则 null。 */
+function cdArg(){
+  const BS = String.fromCharCode(92);
+  const m = new RegExp('^/cd(?:' + BS + 's+(.*))?$').exec(input.value);
+  return m ? (m[1] ?? '') : null;
+}
+
+/** 输入是 /cd 就实时拉候选目录（预览），不是就收起。 */
+async function refreshCdMenu(){
+  const arg = cdArg();
+  if (arg === null) { cdHits = []; return; }
+  // 空参数（只打了 /cd）：列**当前 cwd**的内容（后端按 cwd 处理空 q）
+  const q = arg.trim();
+  const seq = ++cdSeq;
+  try {
+    const r = await fetch(API + '/api/dirs?q=' + encodeURIComponent(q));
+    const d = await r.json();
+    if (seq !== cdSeq) return;                 // 已被更新的输入取代
+    cdHits = d.dirs || [];
+    cdHint = arg.trim() === '' ? ('cwd ' + (d.shown || d.cwd || '') + ' —— 也可直接打路径') : (d.hint || '');
+    if (!cdHits.length) { hideCmds(); return; }
+    cdSel = 0;
+    renderCdMenu();
+  } catch (e) { cdHits = []; }
+}
+
+function renderCdMenu(){
+  cmdsEl.innerHTML = '';
+  if (cdHint) {
+    const h = document.createElement('div');
+    h.className = 'hintrow';
+    h.textContent = cdHint;
+    cmdsEl.appendChild(h);
+  }
+  cdHits.forEach((d, i) => {
+    const row = document.createElement('div');
+    row.className = 'c' + (i === cdSel ? ' sel' : '');
+    const n = document.createElement('span'); n.className = 'name';
+    // '..' 显示成 ..；其它显示相对 cwd 的短路径（rel），没有就退回完整路径
+    n.textContent = d.name === '..' ? '..' : (d.rel || d.path);
+    n.title = d.path;
+    const t = document.createElement('span'); t.className = 'desc';
+    t.textContent = d.name === '..' ? '上一层' : '目录';
+    row.appendChild(n); row.appendChild(t);
+    row.addEventListener('mousedown', (e) => { e.preventDefault(); cdSel = i; acceptCd(); });
+    cmdsEl.appendChild(row);
+  });
+  cmdsEl.classList.add('on');
+}
+
+/**
+ * 选中目录：填进输入框（保留 /cd 前缀）并**继续列下一层**，
+ * 像 @ 那样一路走进去；用户回车才算真的 /cd。
+ */
+function acceptCd(){
+  const d = cdHits[cdSel];
+  if (!d) return false;
+  // 写显示用路径（rel）—— 和你输入的形式一致
+  input.value = '/cd ' + (d.rel || d.path);
+  const end = input.value.length;
+  input.setSelectionRange(end, end);
+  cdHits = [];
   hideCmds();
   autosize(); updateCount(); saveDraft();
+  refreshCdMenu();          // 接着列这个目录的下一层
   return true;
 }
 
@@ -1304,7 +1489,14 @@ function submitInput(pendingMode){
     const m = parseCmd(text);
     const typed = (m && m[1] || '').toLowerCase();
     const hits = COMMANDS.filter(c => c.name.slice(1).indexOf(typed) === 0);
-    if (hits.length) { runCommand(hits[cmdSel] || hits[0], m && m[2] || ''); return; }
+    if (hits.length) {
+      // 输入是 /cd（带目录参数）时，菜单里对应的是目录候选不是命令候选，
+      // cmdSel 可能是别的命令的旧值 —— 直接取精确匹配的 /cd。
+      const exact = hits.find(c => c.name === '/' + typed);
+      const pick = (cdHits.length && !cmdList.length && exact) ? exact : (hits[cmdSel] || hits[0]);
+      runCommand(pick, m && m[2] || '');
+      return;
+    }
   }
   input.value = '';
   drafts.delete(activeId);
@@ -1343,12 +1535,22 @@ document.addEventListener('click', (e) => {
 form.addEventListener('submit', (e) => { e.preventDefault(); submitInput(); });
 input.addEventListener('input', () => {
   autosize(); updateCount(); saveDraft();
-  if (maybeCommand()) { cmdSel = 0; renderCmds(); }
+  // /cd 的目录预览优先：它自己就是一个带候选的命令
+  if (cdArg() !== null) { refreshCdMenu(); }
+  else if (maybeCommand()) { cmdSel = 0; renderCmds(); }
   else { refreshAtMenu(); }   // 不在输入 / 命令时看是不是 @ 文件引用
 });
 input.addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return;            // 输入法候选上屏时不误发
   // 命令候选菜单打开时，上下选择、Tab/Enter 采用、Esc 关闭
+  // /cd 目录预览菜单：上下选、Tab/Enter 采用、Esc 关
+  if (cdHits.length && cmdsEl.classList.contains('on')) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); cdSel = (cdSel + 1) % cdHits.length; renderCdMenu(); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); cdSel = (cdSel - 1 + cdHits.length) % cdHits.length; renderCdMenu(); return; }
+    if (e.key === 'Tab') { e.preventDefault(); acceptCd(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); cdHits = []; hideCmds(); return; }
+    // Enter 不拦截：让 /cd <路径> 正常回车执行
+  }
   // @ 文件补全菜单优先于命令菜单（它更局部）
   if (atHits.length && cmdsEl.classList.contains('on') && !cmdList.length) {
     if (e.key === 'ArrowDown') { e.preventDefault(); atSel = (atSel + 1) % atHits.length; renderAtMenu(); return; }
@@ -1474,7 +1676,7 @@ function renderPanel(){
   resetBtn.id = 'cfgreset'; resetBtn.type = 'button'; resetBtn.textContent = '恢复默认';
   resetBtn.addEventListener('click', async () => {
     try {
-      const r = await fetch('/api/settings/reset', {method:'POST'});
+      const r = await fetch(API + '/api/settings/reset', {method:'POST'});
       const d = await r.json();
       if (d && d.settings) CFG = Object.assign({}, CFG, d.settings);
     } catch (e) {}
@@ -1530,7 +1732,7 @@ document.getElementById('newchat').addEventListener('click', newChat);
 /* ---------- 状态徽标 ---------- */
 async function refreshStats(){
   try {
-    const r = await fetch('/api/stats');
+    const r = await fetch(API + '/api/stats');
     if (!r.ok) return;
     const s = await r.json();
     badge.textContent = 'v4 · turns ' + s.turns + (s.busy ? ' · busy' : '') + ' · chats ' + s.chats;
@@ -1545,13 +1747,43 @@ setInterval(refreshStats, 5000);
 
 applySettings();
 
-(async () => {
+/** 启动：URL 里有 /chat/<id> 就选它，否则用服务端的 active。 */
+async function boot(){
   await loadSettings();
+  loadCwd();
+  const fromUrl = routeChatId();
+  if (fromUrl) {
+    activeId = fromUrl;
+    saveDraft();          // 先记下（随后 restoreDraft 会读它）
+  }
   await refreshHistory(false);
-})();
+  if (fromUrl && typeof activeId === 'string' && activeId !== fromUrl) {
+    // URL 里的会话不存在（被删了 / 手打了错的）：退回服务端 active 并纠正 URL
+    activeId = fromUrl;
+    await refreshHistory(false);
+  }
+  syncRoute(true);
+}
+boot();
+
+// 浏览器前进 / 后退：按 URL 切会话
+window.addEventListener('popstate', () => {
+  const id = routeChatId();
+  if (!id || id === activeId || busy) return;
+  saveDraft();
+  activeId = id;
+  renderChats();
+  refreshHistory(false);
+});
 `;
 
-export function page(): string {
+/**
+ * base path：整个应用挂在 <base> 下（默认 ''，即根）。
+ * 页面里所有 fetch 都用注入的 API 常量拼，不再硬编码 '/api/...'。
+ */
+export function page(base = ''): string {
+  const B = String(base || '').replace(/\/+$/, '');   // '' 或 '/agent-chat'
+  const boot = '<script>window.__BASE=' + JSON.stringify(B) + ';var API=window.__BASE;</script>';
   return `<!doctype html>
 <html lang="zh">
 <head>
@@ -1596,7 +1828,8 @@ export function page(): string {
     </div>
   </div>
 </div>
-<script>${SCRIPT}</script>
+${boot}<script>${SCRIPT}</script>
 </body>
 </html>`;
 }
+

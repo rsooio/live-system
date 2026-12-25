@@ -65,8 +65,40 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 - `boot.ts` — 薄封装：`ensure()` 返回 `{ server, url, port, restarted }`，另有 `stop()` / `isRunning()`。
 
 真正的对话循环和工具在 `/agent/`：`main.ts`（`ask` + 事件流）、`prompt.ts`（系统提示）、
-`tools.ts`（`tools` / `invoke`，即 list_files / read_file / write_file / delete_file / run）。
+`tools.ts`（`tools` / `invoke`，即 run / web_search / web_fetch —— 文件读写走 run 里的 fs）。
 改了 `/agent/*.ts` 记得 `reload`，下一条用户消息起用新实现。
+
+## Base path
+
+应用可以整体挂在某个前缀下（默认无前缀 = 根）。设 `state.basePath = '/agent-chat'`
+或环境变量 `APP_BASE_PATH=/agent-chat`：
+
+- `/` 与裸前缀 `/agent-chat` 都 302 到 `/agent-chat/`
+- 前缀之外的路径一律 404（响应里带 `base` 提示）
+- `handle()` 用 `stripBase()` 剥掉前缀再走原路由表 —— 路由本身不用改
+- 页面由 `page(base)` 渲染，注入 `window.__BASE` 与 `var API = window.__BASE`；
+  脚本里所有请求都写成 `fetch(API + '/api/...')`，不再硬编码绝对路径
+
+## `/cd` 工作目录
+
+输入框里打 `/cd <目录>` 切换 agent 的工作目录。`state.cwd` 存的是**真实绝对路径**，
+默认 **$HOME**（`/cd` 不带参数回到它）。`~` 就是 $HOME：
+
+```
+/cd ~                -> ~            ($HOME)
+/cd ~/x              -> ~/x          ($HOME/x)
+/cd /tmp             -> /tmp         （真实绝对路径）
+/cd app              -> 相对当前 cwd
+```
+
+- `GET /api/cwd` → `{ok, cwd, shown, home, root}`（`shown` 是显示串：$HOME→`~`，$HOME 下→`~/x`）
+- `POST /api/cd` `{path}` → `{ok, cwd, shown, from, fromShown}`；空 `path` = 回 $HOME；不存在 404、是文件 400
+- 之后 `run` 里 `fs.read` / `fs.write` / `fs.delete` / `fs.list` 的**相对路径按 cwd 解析**：
+  - **工作区内**（`…/workspace/…`）仍走 host.workspace（路径还是 `/agent/x.ts` 这种相对形式）
+  - **工作区外**（`$HOME`、`/tmp` 等）直读 node:fs —— 所以 `/cd ~` 之后确实能读写家目录
+  - `fs.cwd` / `fs.home` / `fs.root` 能看到当前位置
+- 老版本存的「工作区相对」cwd（`/`、`/app`）会在读取时自动迁移成真实绝对路径
+- 页面在配置条左侧**常显** `cwd ~` / `cwd ~/live-system/workspace/app`
 
 ## HTTP 接口
 

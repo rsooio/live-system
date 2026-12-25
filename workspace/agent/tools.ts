@@ -1,4 +1,8 @@
 import { inspect } from 'node:util';
+import * as nodeFs from 'node:fs/promises';
+import * as nodePath from 'node:path';
+import * as nodeOs from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { webSearch, webFetch, formatHits, toSources } from './search.ts';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as FunctionConstructor;
@@ -8,64 +12,20 @@ export const tools = [
   {
     type: 'function',
     function: {
-      name: 'list_files',
-      description: 'List all files in the workspace as paths like /agent/main.ts.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'read_file',
-      description: 'Read a workspace file (path like /agent/main.ts).',
-      parameters: {
-        type: 'object',
-        properties: { path: { type: 'string' } },
-        required: ['path'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'write_file',
-      description:
-        'Create or overwrite a workspace file. Does not reload loaded modules; call reload(path) from run afterwards. ' +
-        'Agent source files live in /agent/ and can be rewritten this way.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string' },
-          content: { type: 'string' },
-        },
-        required: ['path', 'content'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'delete_file',
-      description: 'Delete a workspace file.',
-      parameters: {
-        type: 'object',
-        properties: { path: { type: 'string' } },
-        required: ['path'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'run',
       description:
         'Run an async JS function body in the live host runtime (same globalThis as loaded modules). ' +
-        'In scope: loader, fs (workspace), state (persistent object), load(pathOrUrl), reload(pathOrUrl), log(...args). ' +
+        'In scope: loader, fs (file access), state (persistent object), load(pathOrUrl), reload(pathOrUrl), log(...args). ' +
+        'This is THE way to read/write/list files (there are no separate file tools). ' +
+        'fs.list(dir?) -> array of real absolute paths; fs.read(path) -> string (utf8); ' +
+        'fs.write(path, content) -> Promise<void> (creates parent dirs); fs.delete(path) -> Promise<void>. ' +
+        'Paths are plain filesystem paths and behave the SAME everywhere (no workspace sandbox): ' +
+        '~ is $HOME, a leading / is an absolute path, anything else resolves against the current cwd (fs.cwd; change it with /cd). ' +
+        'fs.home / fs.root tell you $HOME and the app workspace root. ' +
         'Use return to return a JSON-serializable value; console.log/info/warn/error and log() are captured and returned with it. ' +
-        'Example: await reload("/app/routes.ts"); return (await load("/app/routes.ts")).handle ? "ok" : "bad";',
+        'Example: const s = await fs.read("/etc/hostname"); return s.length; ' +
+        'Modules are live (load/reload use WORKSPACE paths, separate from fs — so /agent/x.ts works even after /cd to $HOME): ' +
+        'await reload("/app/routes.ts"); return (await load("/app/routes.ts")).handle ? "ok" : "bad";',
       parameters: {
         type: 'object',
         properties: { code: { type: 'string' } },
@@ -137,11 +97,9 @@ function serialize(value: unknown): unknown {
 }
 
 function summarizeCall(name: string, args: Record<string, any>): string {
-  if (name === 'write_file') return `${args.path} (${String(args.content ?? '').length} chars)`;
   if (name === 'run') {
     return '\n' + String(args.code ?? '').split('\n').map((line) => '    ' + line).join('\n');
   }
-  if (name === 'read_file' || name === 'delete_file') return String(args.path ?? '');
   if (name === 'web_search') {
     const extra = args.count ? ' (' + args.count + ')' : '';
     return '"' + String(args.query ?? '').replace(/\s+/g, ' ').slice(0, 120) + '"' + extra;
@@ -166,14 +124,63 @@ async function runCode(code: string): Promise<string> {
   console.warn = record;
   console.error = record;
 
-  const toUrl = (p: string) =>
-    p.startsWith('file:') || p.startsWith('node:') || p.startsWith('npm:') ? p : fs.url(p);
-  const load = (p: string) => loader.import(toUrl(p));
-  const reload = (p: string) => loader.reload(toUrl(p));
+  // run 里的 fs：**一套行为**（统一走 node:fs 真实路径）——
+  // 工作区内外没有两套逻辑：同样的路径解析、同样的过滤、同样的返回值形状。
+  const cwdProxy = Object.create(fs as any) as any;
+  cwdProxy.cwd = cwd();
+  cwdProxy.home = homeDir();
+  cwdProxy.root = wsRoot();
+
+  cwdProxy.read = (p: string) => nodeFs.readFile(resolvePath(p), 'utf8');
+  cwdProxy.write = async (p: string, content: string) => {
+    const abs = resolvePath(p);
+    await nodeFs.mkdir(nodePath.dirname(abs), { recursive: true });
+    await nodeFs.writeFile(abs, content, 'utf8');
+  };
+  cwdProxy.delete = (p: string) => nodeFs.rm(resolvePath(p), { force: true });
+  cwdProxy.url = (p: string) => pathToFileURL(resolvePath(p)).href;
+
+  /**
+   * list(dir?)：递归列文件，返回**真实绝对路径**（和 read/write 用的是同一套路径）。
+   * 不给 dir 就用当前 cwd。跳过 node_modules 和隐藏项，深度和条数有上限。
+   */
+  cwdProxy.list = async (dir?: string) => {
+    const abs = dir ? resolvePath(dir) : cwd();
+    const out: string[] = [];
+    const walk = async (d: string, depth: number) => {
+      if (depth > 4 || out.length > 1000) return;
+      const ents = await nodeFs.readdir(d, { withFileTypes: true }).catch(() => []);
+      for (const e of ents) {
+        if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+        const p = nodePath.join(d, e.name);
+        if (e.isDirectory()) await walk(p, depth + 1);
+        else out.push(p);
+      }
+    };
+    await walk(abs, 0);
+    return out.sort();
+  };
+
+  /**
+   * load/reload 走**工作区路径**（应用自修改那一套），和 fs 的真实 cwd 路径分开：
+   *   load('/agent/main.ts')           -> workspace/agent/main.ts
+   *   load('/home/rs/...')             -> 原样（真实绝对路径也行）
+   *   load('file://…' / node: / npm:)  -> 原样
+   * 这样即使 /cd 到 $HOME，改自己的模块仍然用 /agent/*.ts 这种工作区路径。
+   */
+  const wsAbs = (p: string) => {
+    const raw = String(p ?? '');
+    if (raw.startsWith('file:') || raw.startsWith('node:') || raw.startsWith('npm:')) return raw;
+    const root = wsRoot();
+    if (raw === root || raw.startsWith(root + '/')) return 'file://' + raw;   // 已经是真实路径
+    return (globalThis as any).host.workspace.url(raw);                       // 工作区相对路径
+  };
+  const load = (p: string) => loader.import(wsAbs(p));
+  const reload = (p: string) => loader.reload(wsAbs(p));
 
   try {
     const fn = new AsyncFunction('loader', 'fs', 'state', 'load', 'reload', 'log', code);
-    const value = await fn(loader, fs, state, load, reload, record);
+    const value = await fn(loader, cwdProxy, state, load, reload, record);
     const payload: Record<string, unknown> = { result: serialize(value) };
     if (captured.length) payload.logs = captured;
     return JSON.stringify(payload, null, 2);
@@ -203,6 +210,51 @@ function rememberSearch(query: string | undefined, sources: Array<{ title: strin
   if (bucket.items.length > bucket.limit) bucket.items = bucket.items.slice(-bucket.limit);
 }
 
+/**
+ * 当前工作目录（state.cwd）。默认是工作区根 '/'。
+ * 输入框里 /cd <dir> 会改它；之后给模型的相对路径都按它解析。
+ */
+/** $HOME —— `~` 展开成它。 */
+function homeDir(): string {
+  const p = globalThis as any;
+  return p.process?.env?.HOME || nodeOs.homedir() || '/';
+}
+
+/** 工作区根（真实绝对路径）。 */
+function wsRoot(): string {
+  return (globalThis as any).host.workspace.root;
+}
+
+/**
+ * 当前工作目录（state.cwd）—— 真实绝对路径，默认 $HOME。
+ * 老版本存的是「工作区相对」路径（'/'、'/app'），这里会把它迁移成真实路径。
+ */
+function cwd(): string {
+  const v = (globalThis as any).state?.cwd;
+  const raw = typeof v === 'string' && v ? v : '';
+  if (!raw) return homeDir();
+  if (raw === homeDir() || raw.startsWith(homeDir() + '/')) return raw;
+  if (raw.startsWith('/')) {
+    const root = wsRoot();
+    const migrated = raw === '/' ? root : nodePath.join(root, raw.slice(1));
+    if (nodePath.resolve(migrated) !== raw) {
+      (globalThis as any).state.cwd = migrated;
+      return migrated;
+    }
+  }
+  return raw;
+}
+
+/** 解析成真实绝对路径：~ -> $HOME，相对 -> 基于 cwd，绝对 -> 原样；折叠 . 和 .. */
+function resolvePath(p: string): string {
+  let raw = String(p ?? '').trim();
+  if (!raw) return cwd();
+  if (raw === '~') raw = homeDir();
+  else if (raw.startsWith('~/')) raw = homeDir() + '/' + raw.slice(2);
+  const joined = raw.startsWith('/') ? raw : nodePath.join(cwd(), raw);
+  return nodePath.resolve(joined);
+}
+
 export async function invoke(name: string, rawArgs: string): Promise<string> {
   const { host } = globalThis as any;
   let args: Record<string, any>;
@@ -216,20 +268,6 @@ export async function invoke(name: string, rawArgs: string): Promise<string> {
   let output: string;
   try {
     switch (name) {
-      case 'list_files':
-        output = JSON.stringify(await host.workspace.list());
-        break;
-      case 'read_file':
-        output = await host.workspace.read(args.path);
-        break;
-      case 'write_file':
-        await host.workspace.write(args.path, args.content);
-        output = `wrote ${args.path} (${String(args.content).length} chars)`;
-        break;
-      case 'delete_file':
-        await host.workspace.delete(args.path);
-        output = `deleted ${args.path}`;
-        break;
       case 'run':
         output = await runCode(args.code);
         break;
