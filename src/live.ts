@@ -18,12 +18,12 @@ export interface LiveNamespaceOptions {
     changes: DefChange[],
     meta?: { note?: string; origin?: 'file' },
   ) => void | Promise<void>;
-  /** 定义历史（由宿主注入，一般来自 SQLite store）。 */
-  history?: (name?: string, limit?: number) => any;
   /** apply / restore 批次列表。 */
   batches?: (limit?: number) => any;
-  /** 某个更新时间点的完整快照。 */
+  /** 某个更新时间点的完整快照（定义表）。 */
   snapshotAt?: (at: number) => Record<string, string>;
+  /** 某个更新时间点的整份 defs.ts 文本。 */
+  textAt?: (at: number) => string;
 }
 
 interface ScopeRuntime {
@@ -205,12 +205,6 @@ export class LiveNamespace {
     return this.call('main');
   }
 
-  /** 定义变更历史；name 省略时返回最近的变更摘要。 */
-  history(name?: string, limit?: number): any {
-    if (!this.options.history) throw new Error('未配置定义历史存储');
-    return this.options.history(name, limit);
-  }
-
   /** apply / restore 批次列表（含更新时间）。 */
   batches(limit?: number): any {
     if (!this.options.batches) throw new Error('未配置定义历史存储');
@@ -221,6 +215,12 @@ export class LiveNamespace {
   snapshotAt(at: number): Record<string, string> {
     if (!this.options.snapshotAt) throw new Error('未配置定义历史存储');
     return this.options.snapshotAt(at);
+  }
+
+  /** 某个更新时间点的整份 defs.ts 文本。 */
+  textAt(at: number): string {
+    if (!this.options.textAt) throw new Error('未配置定义历史存储');
+    return this.options.textAt(at);
   }
 
   /** 精确还原到某个更新时间点（含该时刻），并把还原本身记录为一个新批次。 */

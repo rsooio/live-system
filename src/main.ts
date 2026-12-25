@@ -1,10 +1,11 @@
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { DefsFile, syncDefsFromFile } from './file-defs.ts';
+import { readFile } from 'node:fs/promises';
+import { DefsFile, formatDefs, syncDefsFromFile } from './file-defs.ts';
+import { DefsStore } from './store.ts';
 import { Workspace } from './fs.ts';
 import { LiveNamespace } from './live.ts';
-import { DefStore } from './store.ts';
 
 const ENDPOINT = 'https://api.deepseek.com/chat/completions';
 
@@ -50,36 +51,28 @@ const host: Record<string, any> = { workspace, llm };
 // 模块与内核共享同一个 realm
 Object.assign(globalThis, { state, host });
 
-const store = new DefStore(dbPath);
+const store = new DefsStore(dbPath);
 const defsFile = new DefsFile(defsPath);
-
-// 首次运行（或 reset 后）：初始化 SQLite 历史库，并记录第 1 个历史批次。
-// 若 workspace/defs.ts 已存在则以它为起点，否则用 seed/defs.ts。
-if (!store.hasData()) {
-  const current = await defsFile.read().catch((error: any) => {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  });
-  const seed = current ?? (await seedFile.read());
-  store.seed(seed, current ? 'workspace:defs.ts' : 'seed');
-  console.log(
-    `[defs] 初始化 ${dbPath}（${Object.keys(seed).length} 条定义，来源 ${current ? 'workspace/defs.ts' : 'seed/defs.ts'}）`,
-  );
-}
 
 const live = new LiveNamespace(
   { state, host },
   {
     // 当前定义以 workspace/defs.ts 为准（文件编辑触发同步不回写文件）；
-    // SQLite 只作历史账本：每次 apply/restore/文件变更记录成一个批次。
+    // SQLite 只作历史账本（workspace/defs.db）：每个版本存一整份 defs.ts 全文。
     async onApply(snapshot, changes, meta) {
       if (!changes.length) return;
-      store.applyChanges(changes, { order: Object.keys(snapshot), note: meta?.note });
-      if (meta?.origin !== 'file') await defsFile.write(snapshot);
+      let text: string;
+      if (meta?.origin === 'file') {
+        text = await readFile(defsPath, 'utf8');
+      } else {
+        await defsFile.write(snapshot);
+        text = formatDefs(snapshot);
+      }
+      store.append(text, changes, { note: meta?.note ?? null, count: Object.keys(snapshot).length });
     },
-    history: (name, limit) => store.history(name, limit),
     batches: (limit) => store.batches(limit),
     snapshotAt: (at) => store.snapshotAt(at),
+    textAt: (at) => store.textAt(at),
   },
 );
 (globalThis as any).live = live;
@@ -87,9 +80,15 @@ const live = new LiveNamespace(
 let stopWatch: (() => void) | null = null;
 
 try {
-  // 单文件是当前定义的源：文件不存在时用 SQLite 当前快照（或 seed）生成。
-  const initial = await defsFile.ensure(store.load());
+  // 单文件是当前定义的源：文件不存在时用最新一版快照（或 seed）生成。
+  const initial = await defsFile.ensure(store.latest() ?? (await seedFile.read()));
   await live.replace(initial, { persist: false });
+  // 第 1 版历史以当前文件全文为基线快照。
+  if (!store.count()) {
+    const text = await readFile(defsPath, 'utf8').catch(() => formatDefs(initial));
+    store.append(text, [], { note: 'baseline', count: Object.keys(initial).length });
+    console.log(`[defs] 初始化 ${dbPath}（${Object.keys(initial).length} 条定义）`);
+  }
 
   const syncNow = async (): Promise<string[] | null> => {
     try {

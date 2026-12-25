@@ -801,7 +801,7 @@ function getSystemPrompt(): string {
 全局对象 / 运行时：
 - state：持久对象，跨作用域重建保留。对话历史在 state.messages，会话在 state.chats，成本在 state.cost 等。
 - host：{ workspace, llm }；host.workspace.root 是工作区根（真实绝对路径）。
-- live：当前命名空间对象：live.apply({名字: 表达式, ...}) 合并并应用（已有名字局部重定义，新增名字重建作用域）；live.get(name)、live.source(name)、live.names()、live.snapshot()、live.call(name, ...args)。历史相关：live.history(name?, limit?)、live.batches(limit?)、live.snapshotAt(at)、live.restoreTo(at)。
+- live：当前命名空间对象：live.apply({名字: 表达式, ...}) 合并并应用（已有名字局部重定义，新增名字重建作用域）；live.get(name)、live.source(name)、live.names()、live.snapshot()、live.call(name, ...args)。历史是整份 defs.ts 的快照版本（不按变量分）：live.batches(limit?) 列版本、live.snapshotAt(at) 取某版整份快照、live.restoreTo(at) 还原到那一版。
 - call(name, ...args)：按名字调用当前最新定义（函数返回 Promise；不是函数且不传参时直接返回它的当前值，等价于 live.get(name)）。长生命周期回调（HTTP server 路由分发等）都用它，重定义后下一条请求自动生效。
 - 保留名字（不能用作定义名）：state、host、live、call。
 
@@ -813,7 +813,7 @@ function getSystemPrompt(): string {
   - 新增定义用 append_file 在文件末尾追加 // @def <名字> 块（先确认名字不存在）；
   - 删除定义用 edit_file 删掉完整块（含 // @def 标记行）。
   defs.ts 保存后宿主自动解析、diff，只把变更/新增/删除原子地重新应用到命名空间；edit_file/append_file 会立即校验，写坏时自动回滚并返回错误。查看定义名/源码可在 run 里用 live.names()/live.source(name)，需要整段应用也可以在 run 里调用 live.apply。
-- 一批变更要么全部编译/求值成功并一次性生效，要么整批不生效（旧定义保持不变）；文件写坏时当前定义也保持不变。每次生效的变更自动在 SQLite（workspace/defs.db）记录历史与更新时间；需要查历史/还原时可在 run 里用 live.history/live.batches/live.snapshotAt/live.restoreTo，或访问 /api/defs/*。
+- 一批变更要么全部编译/求值成功并一次性生效，要么整批不生效（旧定义保持不变）；文件写坏时当前定义也保持不变。每次生效的变更自动在 SQLite（workspace/defs.db）的 versions 表里存一整份 defs.ts 全文（字段 at/note/names/count/text，不存 diff）；需要查历史/还原时可在 run 里用 live.batches/live.snapshotAt/live.restoreTo，或访问 /api/defs/*。
 - 新增/删除名字或 restore 会重建作用域，所有定义重新求值（顶层变量重置）；需要跨重建保留的状态放 state（或 globalThis）。
 - 已有名字改定义会在同一作用域内立即生效：当前消息里后续按名字直接调用也会看到新定义（正在执行的函数体本身不会被中途替换）。新增/删除名字会重建作用域，旧闭包仍指向旧一代；需要拿最新定义时用 call('名字', ...)。
 - 改自身代码时保持契约：ask(input, opts)、getSystemPrompt()、tools、invoke(name, rawArgs)、handle(req, res)、start(port)、main()。宿主每次消息用 call('ask', ...)；HTTP server 每条请求用 call('handle', ...) 分发；main() 是启动函数。
@@ -4820,10 +4820,9 @@ async function handleDefs(req: IncomingMessage, res: ServerResponse, path: strin
     return;
   }
 
-  if (method === 'GET' && path === '/api/defs/history') {
-    const name = url.searchParams.get('name') || undefined;
+  if (method === 'GET' && (path === '/api/defs/versions' || path === '/api/defs/history')) {
     const limit = Number(url.searchParams.get('limit') ?? 50) || 50;
-    json(res, 200, { ok: true, ...(name ? { name, versions: live.history(name, limit) } : { batches: live.batches(limit) }) });
+    json(res, 200, { ok: true, versions: live.batches(limit) });
     return;
   }
 

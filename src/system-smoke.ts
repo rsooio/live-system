@@ -3,16 +3,17 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseDefs } from './file-defs.ts';
+import { formatDefs, parseDefs } from './file-defs.ts';
 import { LiveNamespace } from './live.ts';
-import { DefStore } from './store.ts';
+import { DefsStore } from './store.ts';
 
 const workspaceRoot = fileURLToPath(new URL('../workspace/', import.meta.url));
 const seedDefs = parseDefs(await readFile(new URL('../seed/defs.ts', import.meta.url), 'utf8'));
 const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'live-system-'));
 const dbPath = path.join(tmpDir, 'defs.db');
-let store = new DefStore(dbPath);
-store.seed(seedDefs, 'seed');
+let store = new DefsStore(dbPath);
+const seedText = formatDefs(seedDefs);
+store.append(seedText, [], { note: 'seed', count: Object.keys(seedDefs).length });
 
 const state: Record<string, any> = {};
 const tmpDefsPath = path.join(tmpDir, 'defs.ts');
@@ -33,15 +34,14 @@ const live = new LiveNamespace(
   { state, host },
   {
     onApply(snapshot, changes, meta) {
-      store.applyChanges(changes, { order: Object.keys(snapshot), note: meta?.note });
+      store.append(formatDefs(snapshot), changes, { note: meta?.note ?? null, count: Object.keys(snapshot).length });
     },
-    history: (name, limit) => store.history(name, limit),
     batches: (limit) => store.batches(limit),
     snapshotAt: (at) => store.snapshotAt(at),
   },
 );
 try {
-  const applied = await live.apply(store.load(), { persist: false });
+  const applied = await live.apply(store.latest() ?? {}, { persist: false });
   assert.ok(applied.includes('ask'));
   assert.ok(applied.includes('handle'));
   assert.ok(applied.includes('main'));
@@ -51,7 +51,7 @@ try {
   );
 
   // 系统提示、页面、工具都来自命名空间定义
-  assert.ok((await live.call('getSystemPrompt')).includes('SQLite'));
+  assert.ok((await live.call('getSystemPrompt')).includes('live.batches'));
   assert.equal(live.call('DEFAULT_PORT'), 3456);
   await assert.rejects(() => live.call('complete'), /messages 必须是数组/);
   assert.ok((await live.call('page')).includes('Agent Chat'));
@@ -97,11 +97,10 @@ try {
   await live.apply({ liveSmokeAdd: '(a: number, b: number) => a + b' });
   assert.equal(await live.call('liveSmokeAdd', 2, 3), 5);
   assert.equal(live.source('liveSmokeAdd'), '(a: number, b: number) => a + b');
-  const t1 = store.batches(1)[0].at;
-  const hist1 = store.history('liveSmokeAdd');
-  assert.equal(hist1.length, 1);
-  assert.equal(hist1[0].source, '(a: number, b: number) => a + b');
-  assert.equal(hist1[0].updated_at, t1);
+  const v1 = store.batches(1)[0];
+  const t1 = v1.at;
+  assert.ok(v1.names.includes('liveSmokeAdd'));
+  assert.equal(store.snapshotAt(t1).liveSmokeAdd, '(a: number, b: number) => a + b');
 
   // 再改一次 + 新增一个定义：同一批共享同一个更新时间
   await live.apply({
@@ -112,10 +111,10 @@ try {
   assert.ok(t2 > t1);
   assert.equal(await live.call('liveSmokeAdd', 2, 3), 6);
   assert.equal(live.get('liveSmokeExtra'), 'extra');
-  assert.deepEqual(
-    store.history('liveSmokeAdd').map((v: any) => v.updated_at),
-    [t2, t1],
-  );
+  // 每个版本是一整份快照：都能读到当时的 liveSmokeAdd
+  assert.equal(store.snapshotAt(t1).liveSmokeAdd, '(a: number, b: number) => a + b');
+  assert.equal(store.snapshotAt(t2).liveSmokeAdd, '(a, b) => a + b + 1');
+  assert.deepEqual(store.batches(1)[0].names.slice().sort(), ['liveSmokeAdd', 'liveSmokeExtra']);
 
   // 精确还原到 t1：新增的 liveSmokeExtra 被移除，liveSmokeAdd 回到 v1
   const snap1 = live.snapshotAt(t1);
@@ -136,8 +135,8 @@ try {
   // 重启（重新打开数据库）后当前定义一致
   const expected = live.snapshot();
   store.close();
-  store = new DefStore(dbPath);
-  assert.deepEqual(store.load(), expected);
+  store = new DefsStore(dbPath);
+  assert.deepEqual(store.latest(), expected);
 
   // main 的服务器分发通过 call('handle')：重定义 page 后同一 server 立即生效
   const app = await live.call('start', 0);
@@ -150,9 +149,10 @@ try {
     assert.ok((await (await fetch(app.url + '/')).text()).includes('Agent Chat'));
 
     // 定义历史 / 快照 HTTP 接口
-    const histJson = await (await fetch(app.url + '/api/defs/history?name=liveSmokeAdd')).json();
-    assert.equal(histJson.ok, true);
-    assert.ok(histJson.versions.length >= 2);
+    const verJson = await (await fetch(app.url + '/api/defs/versions?limit=5')).json();
+    assert.equal(verJson.ok, true);
+    assert.ok(verJson.versions.length >= 2);
+    assert.ok(verJson.versions[0].names.length >= 1);
     const snapJson = await (await fetch(app.url + `/api/defs/snapshot?at=${t1}`)).json();
     assert.equal(snapJson.ok, true);
     assert.ok(snapJson.names.includes('liveSmokeAdd'));
