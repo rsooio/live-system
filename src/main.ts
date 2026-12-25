@@ -1,4 +1,3 @@
-import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +11,7 @@ const ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const workspace = new Workspace(fileURLToPath(new URL('../workspace/', import.meta.url)));
 const dbPath = path.join(workspace.root, 'defs.db');
 const defsPath = path.join(workspace.root, 'defs.ts');
-const seedDefs = fileURLToPath(new URL('../seed/defs.json', import.meta.url));
+const seedFile = new DefsFile(fileURLToPath(new URL('../seed/defs.ts', import.meta.url)));
 
 const apiKey = process.env.DEEPSEEK_API_KEY;
 if (!apiKey) {
@@ -46,7 +45,7 @@ const llm = {
   },
 };
 
-const host = { workspace, llm };
+const host: Record<string, any> = { workspace, llm };
 
 // 模块与内核共享同一个 realm
 Object.assign(globalThis, { state, host });
@@ -55,14 +54,17 @@ const store = new DefStore(dbPath);
 const defsFile = new DefsFile(defsPath);
 
 // 首次运行（或 reset 后）：初始化 SQLite 历史库，并记录第 1 个历史批次。
-// 兼容旧版：如果 workspace/defs.json 还在，先把它迁移进 SQLite。
+// 若 workspace/defs.ts 已存在则以它为起点，否则用 seed/defs.ts。
 if (!store.hasData()) {
-  const legacy = path.join(workspace.root, 'defs.json');
-  const hasLegacy = await access(legacy).then(() => true, () => false);
-  const from = hasLegacy ? legacy : seedDefs;
-  const seed = JSON.parse(await readFile(from, 'utf8')) as Record<string, string>;
-  store.seed(seed, hasLegacy ? 'migrate:defs.json' : 'seed');
-  console.log(`[defs] 初始化 ${dbPath}（${Object.keys(seed).length} 条定义，来源 ${path.basename(from)}）`);
+  const current = await defsFile.read().catch((error: any) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  const seed = current ?? (await seedFile.read());
+  store.seed(seed, current ? 'workspace:defs.ts' : 'seed');
+  console.log(
+    `[defs] 初始化 ${dbPath}（${Object.keys(seed).length} 条定义，来源 ${current ? 'workspace/defs.ts' : 'seed/defs.ts'}）`,
+  );
 }
 
 const live = new LiveNamespace(
@@ -89,35 +91,37 @@ try {
   const initial = await defsFile.ensure(store.load());
   await live.replace(initial, { persist: false });
 
-  let pending = false;
-  let syncing = false;
-  const syncFromFile = async () => {
-    if (syncing) {
-      pending = true;
-      return;
-    }
-    syncing = true;
+  const syncNow = async (): Promise<string[] | null> => {
     try {
-      do {
-        pending = false;
-        try {
-          const changed = await syncDefsFromFile(defsFile, live);
-          if (!changed) continue;
-          (state as any).defsFile = { path: defsPath, at: Date.now(), error: null };
-          console.log(`[defs] 已应用 ${path.basename(defsPath)} 的变更: ${changed.join(', ')}`);
-        } catch (error) {
-          const message = (error as Error).message;
-          (state as any).defsFile = { path: defsPath, at: Date.now(), error: message };
-          console.error(`[defs] 应用 ${defsPath} 失败（当前定义保持不变）: ${message}`);
-        }
-      } while (pending);
-    } finally {
-      syncing = false;
+      const changed = await syncDefsFromFile(defsFile, live);
+      (state as any).defsFile = { path: defsPath, at: Date.now(), error: null };
+      if (changed) {
+        console.log(`[defs] 已应用 ${path.basename(defsPath)} 的变更: ${changed.join(', ')}`);
+      }
+      return changed;
+    } catch (error) {
+      const message = (error as Error).message;
+      (state as any).defsFile = { path: defsPath, at: Date.now(), error: message };
+      console.error(`[defs] 应用 ${defsPath} 失败（当前定义保持不变）: ${message}`);
+      throw error;
     }
   };
 
+  // 串行化文件同步（watcher 与文件工具的同步校验可能并发）
+  let syncQueue: Promise<unknown> = Promise.resolve();
+  const syncDefs = (): Promise<string[] | null> => {
+    const next = syncQueue.then(syncNow, syncNow);
+    syncQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  // 文件工具写 defs.ts 后同步校验/应用；失败时可据此回滚
+  host.defs = { path: defsPath, sync: syncDefs };
   stopWatch = defsFile.watch(() => {
-    void syncFromFile();
+    void syncDefs().catch(() => {});
   });
   process.on('exit', () => stopWatch?.());
 } catch (error) {

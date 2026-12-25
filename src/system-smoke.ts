@@ -3,18 +3,29 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseDefs } from './file-defs.ts';
 import { LiveNamespace } from './live.ts';
 import { DefStore } from './store.ts';
 
 const workspaceRoot = fileURLToPath(new URL('../workspace/', import.meta.url));
-const seedDefs = JSON.parse(await readFile(new URL('../seed/defs.json', import.meta.url), 'utf8'));
+const seedDefs = parseDefs(await readFile(new URL('../seed/defs.ts', import.meta.url), 'utf8'));
 const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'live-system-'));
 const dbPath = path.join(tmpDir, 'defs.db');
 let store = new DefStore(dbPath);
 store.seed(seedDefs, 'seed');
 
 const state: Record<string, any> = {};
-const host = { workspace: { root: workspaceRoot }, llm: {} };
+const tmpDefsPath = path.join(tmpDir, 'defs.ts');
+const host: Record<string, any> = {
+  workspace: { root: workspaceRoot },
+  llm: {},
+  defs: {
+    path: tmpDefsPath,
+    async sync() {
+      parseDefs(await readFile(tmpDefsPath, 'utf8'));
+    },
+  },
+};
 (globalThis as any).state = state;
 (globalThis as any).host = host;
 
@@ -36,7 +47,7 @@ try {
   assert.ok(applied.includes('main'));
   assert.equal(
     live.get('tools').map((t: any) => t.function.name).join(','),
-    'define,list_defs,read_def,def_history,restore_defs,run,web_search,web_fetch,view_image',
+    'run,read_file,search_file,edit_file,append_file,web_search,web_fetch,view_image',
   );
 
   // 系统提示、页面、工具都来自命名空间定义
@@ -50,48 +61,67 @@ try {
   const batches0 = store.batches(1);
   assert.equal(batches0[0].count, Object.keys(seedDefs).length);
 
-  // define 工具 + 历史记录 + 更新时间
-  const defined = await live.call(
+  // 文件工具：通用文件 read/search/edit/append
+  const notesPath = path.join(tmpDir, 'notes.txt');
+  const appended = JSON.parse(
+    await live.call('invoke', 'append_file', JSON.stringify({ path: notesPath, content: 'hello\nworld' })),
+  );
+  assert.equal(appended.ok, true);
+  const notesText = await live.call('invoke', 'read_file', JSON.stringify({ path: notesPath }));
+  assert.ok(notesText.includes('1| hello') && notesText.includes('2| world'));
+  const found = await live.call('invoke', 'search_file', JSON.stringify({ path: notesPath, pattern: 'WORLD', context: 0 }));
+  assert.ok(found.includes('2| world'));
+  const editedNote = JSON.parse(
+    await live.call('invoke', 'edit_file', JSON.stringify({ path: notesPath, old_string: 'hello', new_string: 'hi' })),
+  );
+  assert.equal(editedNote.replacements, 1);
+  assert.equal(await readFile(notesPath, 'utf8'), 'hi\nworld\n');
+  const missingEdit = await live.call('invoke', 'edit_file', JSON.stringify({ path: notesPath, old_string: 'nope', new_string: 'x' }));
+  assert.match(missingEdit, /old_string 在文件中未找到/);
+
+  // defs.ts 写入：校验 + 失败回滚
+  const appendedDef = JSON.parse(
+    await live.call('invoke', 'append_file', JSON.stringify({ content: '// @def fileSmokeX\nconst fileSmokeX = 1;\n' })),
+  );
+  assert.equal(appendedDef.ok, true);
+  assert.ok((await live.call('invoke', 'read_file', JSON.stringify({}))).includes('// @def fileSmokeX'));
+  const badDefEdit = await live.call(
     'invoke',
-    'define',
-    JSON.stringify({ defs: { liveSmokeAdd: '(a: number, b: number) => a + b' } }),
+    'edit_file',
+    JSON.stringify({ old_string: 'const fileSmokeX = 1;', new_string: 'const fileSmokeX = ;' }),
   );
-  assert.equal(JSON.parse(defined).ok, true);
+  assert.match(badDefEdit, /defs\.ts 应用失败，已回滚/);
+  assert.ok((await readFile(tmpDefsPath, 'utf8')).includes('const fileSmokeX = 1;'));
+
+  // 通过 live API 修改定义 + 历史记录 + 更新时间
+  await live.apply({ liveSmokeAdd: '(a: number, b: number) => a + b' });
   assert.equal(await live.call('liveSmokeAdd', 2, 3), 5);
-  assert.equal(
-    await live.call('invoke', 'read_def', JSON.stringify({ name: 'liveSmokeAdd' })),
-    '(a: number, b: number) => a + b',
-  );
+  assert.equal(live.source('liveSmokeAdd'), '(a: number, b: number) => a + b');
   const t1 = store.batches(1)[0].at;
-  const hist1 = JSON.parse(await live.call('invoke', 'def_history', JSON.stringify({ name: 'liveSmokeAdd' })));
-  assert.equal(hist1.versions.length, 1);
-  assert.equal(hist1.versions[0].source, '(a: number, b: number) => a + b');
-  assert.equal(hist1.versions[0].updated_at, t1);
+  const hist1 = store.history('liveSmokeAdd');
+  assert.equal(hist1.length, 1);
+  assert.equal(hist1[0].source, '(a: number, b: number) => a + b');
+  assert.equal(hist1[0].updated_at, t1);
 
   // 再改一次 + 新增一个定义：同一批共享同一个更新时间
-  await live.call(
-    'invoke',
-    'define',
-    JSON.stringify({
-      defs: {
-        liveSmokeAdd: '(a, b) => a + b + 1',
-        liveSmokeExtra: '"extra"',
-      },
-    }),
-  );
+  await live.apply({
+    liveSmokeAdd: '(a, b) => a + b + 1',
+    liveSmokeExtra: '"extra"',
+  });
   const t2 = store.batches(1)[0].at;
   assert.ok(t2 > t1);
   assert.equal(await live.call('liveSmokeAdd', 2, 3), 6);
   assert.equal(live.get('liveSmokeExtra'), 'extra');
-  const hist2 = JSON.parse(await live.call('invoke', 'def_history', JSON.stringify({ name: 'liveSmokeAdd' })));
-  assert.deepEqual(hist2.versions.map((v: any) => v.updated_at), [t2, t1]);
+  assert.deepEqual(
+    store.history('liveSmokeAdd').map((v: any) => v.updated_at),
+    [t2, t1],
+  );
 
   // 精确还原到 t1：新增的 liveSmokeExtra 被移除，liveSmokeAdd 回到 v1
   const snap1 = live.snapshotAt(t1);
   assert.equal(snap1.liveSmokeAdd, '(a: number, b: number) => a + b');
   assert.equal('liveSmokeExtra' in snap1, false);
-  const restored = JSON.parse(await live.call('invoke', 'restore_defs', JSON.stringify({ at: t1 })));
-  assert.equal(restored.ok, true);
+  await live.restoreTo(t1);
   assert.equal(await live.call('liveSmokeAdd', 2, 3), 5);
   assert.equal(live.has('liveSmokeExtra'), false);
   // 还原本身也是一条新历史批次（note restore:<at>）
@@ -145,9 +175,9 @@ try {
     await live.call('stop');
   }
 
-  const batchesViaTool = JSON.parse(await live.call('invoke', 'def_history', JSON.stringify({ limit: 3 })));
-  assert.equal(batchesViaTool.batches.length, 3);
-  assert.ok(batchesViaTool.batches[0].at >= batchesViaTool.batches[1].at);
+  const batches = live.batches(3);
+  assert.equal(batches.length, 3);
+  assert.ok(batches[0].at >= batches[1].at);
 
   console.log('system smoke ok');
 } finally {
