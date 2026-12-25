@@ -41,6 +41,8 @@ try {
 
   // 系统提示、页面、工具都来自命名空间定义
   assert.ok((await live.call('getSystemPrompt')).includes('SQLite'));
+  assert.equal(live.call('DEFAULT_PORT'), 3456);
+  await assert.rejects(() => live.call('complete'), /messages 必须是数组/);
   assert.ok((await live.call('page')).includes('Agent Chat'));
 
   // 初始 seed 是一个历史批次

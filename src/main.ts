@@ -21,6 +21,11 @@ const model = process.env.DEEPSEEK_MODEL ?? 'deepseek-chat';
 
 const state: Record<string, any> = {};
 
+// 兜底：漏掉的 Promise rejection 只记录，不杀进程（live 系统里一次 run 的疏忽不应导致整个服务退出）
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[unhandledRejection]', reason?.stack ?? reason);
+});
+
 const llm = {
   async complete(messages: unknown[], tools?: unknown[]) {
     const body: Record<string, unknown> = { model, messages };

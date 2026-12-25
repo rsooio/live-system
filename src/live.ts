@@ -165,16 +165,28 @@ export class LiveNamespace {
     return this.replace(entries);
   }
 
-  /** 调用命名空间里的函数。 */
-  async call(name: string, ...args: unknown[]): Promise<any> {
+  /**
+   * 按名字调用当前定义。
+   * - 是函数：调用并返回 Promise（异常变成 rejected Promise，和 async 函数一致）。
+   * - 不是函数且没传参数：同步返回它的当前值（等价于 live.get(name)，方便 call('DEFAULT_PORT')；
+   *   调用非函数不会产生未处理的 rejected Promise 把进程带崩）。
+   */
+  call(name: string, ...args: unknown[]): any {
     if (!this.defs.has(name)) throw new Error(`未定义: ${name}`);
     const value = this.values[name];
-    if (typeof value !== 'function') throw new Error(`不是函数: ${name}`);
-    return await (value as (...a: unknown[]) => unknown)(...args);
+    if (typeof value !== 'function') {
+      if (args.length === 0) return value;
+      throw new Error(`不是函数: ${name}（当前值是 ${typeof value}）`);
+    }
+    const p = Promise.resolve().then(() => (value as (...a: unknown[]) => unknown)(...args));
+    // 未 await 的调用不应触发 unhandledRejection 把整个宿主带崩；
+    // 挂一个内部空 catch 标记已处理，await p 仍然会收到原始 rejection。
+    p.catch(() => {});
+    return p;
   }
 
   /** 启动入口：调用 main()。 */
-  start(): Promise<any> {
+  start(): any {
     return this.call('main');
   }
 

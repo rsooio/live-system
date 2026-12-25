@@ -12,6 +12,7 @@ await live.apply({
   describe: '(n: number) => `x=${x}, inc=${inc(n)}`',
 });
 assert.equal(live.get('x'), 1);
+assert.equal(live.call('x'), 1);           // 非函数且无参数：直接返回值
 assert.equal(typeof live.get('inc'), 'function');
 assert.deepEqual(live.names().sort(), ['describe', 'inc', 'x']);
 assert.equal(await live.call('inc', 1), 2);
@@ -99,6 +100,12 @@ try {
   delete state.server;
   delete state.url;
 }
+
+// 未 await 的异步失败调用不应触发 unhandledRejection 带崩进程；await 时仍能收到错误
+await live.define('rejectLater', 'async () => { throw new Error("boom"); }');
+live.call('rejectLater');
+await new Promise((r) => setTimeout(r, 10));
+await assert.rejects(() => live.call('rejectLater'), /boom/);
 
 // 8. 未定义名字保持 ReferenceError
 await live.define('typoCheck', '() => noSuchName + 1');
