@@ -21,6 +21,7 @@ reload 失败会回滚到旧模块图并返回错误，旧版本继续可用。�
 模块加载器规则：
 - 工作区文件即模块。支持 .ts 和 .js；.ts 由 stripTypeScriptTypes 擦除类型后执行，只支持可擦除语法（类型注解、interface、type、泛型、as），不要用 enum、namespace、构造函数参数属性；相对导入要带扩展名（如 './x.ts'）。
 - 相对导入、node: 内置模块、npm: 包（import x from 'npm:name@1.2.3'，由 jspm 解析并 fetch，无复杂裸依赖的包可直接用）、import.meta.url、顶层 await 都可用。
+  **需要通用能力（模糊搜索、diff、日期解析、slugify…）先找现成的 npm 包，不要什么都自己实现**（本工作区就用了 npm:fzf 做 fzf 风格模糊搜索）。
 - load(pathOrUrl) 返回命名空间稳定句柄，首次调用会链接、实例化并求值整个依赖图。**参数是工作区路径**（如 '/agent/main.ts'）；也接受真实绝对路径和 file:/node:/npm: URL —— 不受当前 /cd 的 cwd 影响。
 - reload(pathOrUrl) 重新读取并重建该模块及其所有依赖者。模块级变量在 reload 后重置；需要保留的状态放 globalThis.state。
 - 修改文件后必须 reload 或 load 才生效。

@@ -1,6 +1,6 @@
 import { getSystemPrompt } from './prompt.ts';
 import { tools, invoke } from './tools.ts';
-import { complete, flattenServerCalls, messageCitations } from './llm.ts';
+import { complete, flattenServerCalls, messageCitations, isPeakNow, usageCost } from './llm.ts';
 
 export interface ChatMessage {
   role: string;
@@ -120,6 +120,63 @@ function sanitizeMessages(messages: ChatMessage[]): ChatMessage[] {
 }
 
 /**
+ * 记录一次模型调用的 token 用量 —— 累进 state.cost（总计）和 state.costByChat（按会话）。
+ * 记录的是「估算」还是「真实」(usage.estimated) 也一并留痕。
+ */
+function recordUsage(usage: any, chatId?: string) {
+  if (!usage) return;
+  const g = globalThis as any;
+  g.state ??= {};
+  g.state.cost ??= { calls: 0, prompt: 0, completion: 0, hit: 0, miss: 0, cny: 0, hitCny: 0, missCny: 0, completionCny: 0, estimated: 0, since: Date.now() };
+  const c = g.state.cost;
+  // 钱按**这次调用发生那一刻的时段**算好再累加（不能事后用当前时段重算，
+  // 否则过了高峰时段再刷页面，历史账就变了）。
+  const peakNow = isPeakNow();
+  const cost = usageCost(usage, peakNow);
+  const bump = (o: any) => {
+    // 老数据可能缺字段（undefined），必须 (x ?? 0) 兜底，否则 += 会变 NaN
+    o.calls = (o.calls ?? 0) + 1;
+    o.prompt = (o.prompt ?? 0) + (Number(usage.prompt_tokens ?? usage.prompt ?? 0) || 0);
+    o.completion = (o.completion ?? 0) + (Number(usage.completion_tokens ?? usage.completion ?? 0) || 0);
+    o.hit = (o.hit ?? 0) + (Number(usage.cache_hit_tokens ?? 0) || 0);
+    o.miss = (o.miss ?? 0) + (Number(usage.cache_miss_tokens ?? 0) || 0);
+    o.cny = (o.cny ?? 0) + cost.cny;
+    o.hitCny = (o.hitCny ?? 0) + cost.hitCny;
+    o.missCny = (o.missCny ?? 0) + cost.missCny;
+    o.completionCny = (o.completionCny ?? 0) + cost.completionCny;
+    if (usage.estimated) o.estimated = (o.estimated ?? 0) + 1;
+  };
+  migrateCost(c, peakNow);
+  bump(c);
+  c.lastAt = Date.now();
+  if (chatId) {
+    g.state.costByChat ??= {};
+    const b = g.state.costByChat[chatId] ??= { calls: 0, prompt: 0, completion: 0, hit: 0, miss: 0, cny: 0, hitCny: 0, missCny: 0, completionCny: 0, estimated: 0 };
+    migrateCost(b, peakNow);
+    bump(b);
+  }
+}
+
+/**
+ * 老记录（累计了 prompt/completion 但**没有 cny**）按此刻时段补算一次钱，
+ * 之后由 recordUsage 继续累加、不再重算。
+ * 不做这步的话：从某一刻起 cny 只含新调用的钱，历史那几十块就丢了。
+ */
+function migrateCost(o: any, peak: boolean) {
+  if (!o || o.cny != null) return;
+  const c = usageCost({
+    prompt_tokens: Number(o.prompt ?? 0) || 0,
+    completion_tokens: Number(o.completion ?? 0) || 0,
+    cache_hit_tokens: Number(o.hit ?? 0) || 0,
+    cache_miss_tokens: Number(o.miss ?? 0) || 0,
+  }, peak);
+  o.cny = c.cny;
+  o.hitCny = c.hitCny;
+  o.missCny = c.missCny;
+  o.completionCny = c.completionCny;
+}
+
+/**
  * 本轮进行中的「注入」信箱：用户在处理中继续打字并回车，语义是
  * 「注入当前轮」—— 不新建对话，而是在下一个 step 之前塞进上下文。
  * key 是 ask 的轮次 id；只有正在跑的那一轮会被投递。
@@ -147,7 +204,7 @@ export function canInject(): boolean {
  * ask(input, { onEvent })         -> ChatTurn      （/api/chat 用：边跑边推事件）
  * ask(input, { onEvent, turn })    -> 把事件也记进已有的 turn
  */
-export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatTurn } = {}): Promise<any> {
+export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatTurn; chatId?: string } = {}): Promise<any> {
   const { state } = globalThis as any;
 
   // 卡死自愈：上一轮如果因为上游 hang 住/异常而留下 asking=true，
@@ -228,6 +285,8 @@ export async function ask(input: string, opts: { onEvent?: OnEvent; turn?: ChatT
         });
         message = out.message;
         serverSearch = out.serverSearch;
+        // 成本统计：按本轮所在会话累计
+        recordUsage(out.usage, opts.chatId);
       } catch (error) {
         const text = String((error as Error)?.message ?? error);
         emit({ type: 'error', text });

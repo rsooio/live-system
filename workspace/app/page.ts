@@ -211,7 +211,6 @@ export const STYLE = `
   #cfgbar .opt.open{color:#0d0d0d;border-color:#d9d9d9;background:#f4f4f4}
   #cfgbar .stat.offnote{color:#9a6700}
   #cfgbar .stat.cwdbadge{color:#0d0d0d;font-weight:600}
-  #cfgbar .stat.cwdbadge::before{content:'📁 ';}
   /* popover：绝对定位浮在配置条上方，不撑高输入区 */
   #cfgbar{position:relative}
   #cfgbar .cfgpop{position:absolute;right:0;bottom:100%;margin-bottom:6px;z-index:40;
@@ -652,6 +651,9 @@ async function selectChat(id){
   if (busy || id === activeId) return;
   saveDraft();
   activeId = id;
+  // 先把新会话的 cwd / 成本拿到，再重画 —— 否则 renderChats 那次重画会用上一条会话的，闪一下
+  await loadCwd();
+  await refreshCost();
   renderChats();
   await refreshHistory(false);
   syncRoute(false);
@@ -665,6 +667,8 @@ async function newChat(){
   activeId = d.chat && d.chat.id;
   log.innerHTML = '';
   queue = []; renderQueue();
+  await loadCwd();
+  await refreshCost();
   await refreshHistory(true);
   restoreDraft();
   syncRoute(false);
@@ -756,6 +760,7 @@ async function sendMessage(text){
     markStopping(false);
     setBusy(false);
     await refreshHistory(false);
+    await refreshCost();     // 一轮跑完立刻更新成本（不用等 5s 的轮询）
     updateCount();
     if (CFG.autoFocus) input.focus();
     flushQueue();
@@ -909,6 +914,36 @@ const metaEl = document.getElementById('meta');
 let lastSavedAt = 0;
 let metaStats = { turns: 0, messages: 0, chats: 0, busy: false };
 
+/** 把人民币金额格式化成好看的样子（小额多留几位小数）。 */
+function fmtCny(v){
+  const n = Number(v) || 0;
+  if (n === 0) return '¥0';
+  if (n < 0.01) return '¥' + n.toFixed(4);
+  if (n < 1) return '¥' + n.toFixed(3);
+  return '¥' + n.toFixed(2);
+}
+/** token 数的紧凑写法（pi 风格）：999、1.2K、1.5M、2.3B。 */
+function fmtTok(v){
+  const n = Number(v) || 0;
+  if (n < 1000) return String(n);
+  const trim = (x) => String(x).replace(/([.][0-9]*?)0+$/, '$1').replace(/[.]$/, '');
+  if (n < 1e6) return trim((n / 1e3).toFixed(n < 1e4 ? 2 : 1)) + "K";
+  if (n < 1e9) return trim((n / 1e6).toFixed(n < 1e7 ? 2 : 1)) + "M";
+  return trim((n / 1e9).toFixed(1)) + "B";
+}
+
+/** 整数加千分位。 */
+function fmtInt(v){
+  const n = Math.round(Number(v) || 0);
+  const s = String(Math.abs(n));
+  let out = '';
+  for (let k = 0; k < s.length; k++) {
+    if (k > 0 && (s.length - k) % 3 === 0) out += ',';
+    out += s[k];
+  }
+  return (n < 0 ? '-' : '') + out;
+}
+
 function fmtAge(ms){
   const d = Date.now() - ms;
   if (ms <= 0) return '';
@@ -947,9 +982,16 @@ function applyCwd(p, shown){
 }
 
 /** 启动时拉一次 cwd（页面刷新后恢复显示）。 */
+/** 当前会话的 query 后缀（服务端按 chat 区分 cwd 等 per-chat 状态）。 */
+function chatQuery(){
+  return activeId ? ('&chat=' + encodeURIComponent(activeId)) : '';
+}
+
+/** 拉**当前会话**自己的 cwd（切会话后要重新拉一次）。 */
 async function loadCwd(){
   try {
-    const r = await fetch(API + '/api/cwd');
+    const q = activeId ? ('?chat=' + encodeURIComponent(activeId)) : '';
+    const r = await fetch(API + '/api/cwd' + q);
     const d = await r.json();
     if (d) { if (d.cwd) cwdPath = d.cwd; if (d.shown) cwdShown = d.shown; }
   } catch (e) { /* 读不到就用默认 */ }
@@ -986,8 +1028,29 @@ function renderCfgBar(){
     w.title = ['当前工作目录（/cd 切换）—— fs 的相对路径按它解析',
       '绝对路径：' + cwdPath,
       (cwdShown === '~' ? '~ 就是 $HOME' : '')].filter(Boolean).join(' · ');
-    w.textContent = 'cwd ' + cwdShown;
+    w.textContent = cwdShown;
     cfgBarEl.appendChild(w);
+  }
+
+  // 成本：**当前对话**（不是累计总额），跟在 cwd 同一行。
+  // 显示像 pi 那样紧凑：1.5M tok · 缓存命中 95% · ¥0.203
+  {
+    const cc = (costStats && costStats.chat) || null;
+    if (cc && cc.calls > 0) {
+      const w = document.createElement('span');
+      w.className = 'stat costbadge';
+      const parts = [];
+      parts.push(fmtTok(cc.tokens) + ' tok');
+      if (cc.prompt > 0) parts.push('缓存命中 ' + Math.round((cc.cacheRate || 0) * 100) + '%');
+      parts.push(fmtCny(cc.cny || 0));
+      w.textContent = parts.join(' · ');
+      w.title = '本对话 ' + fmtCny(cc.cny || 0) + ' · ' + cc.calls + ' 次调用'
+        + ' | 输入 ' + fmtInt(cc.prompt) + '（命中 ' + fmtInt(cc.hit || 0) + ' / 未命中 ' + fmtInt(cc.miss || 0) + '）'
+        + ' · 输出 ' + fmtInt(cc.completion) + ' tokens'
+        + ' | 按每次调用当时的时段单价累计（现在' + (costStats.peak ? '高峰' : '空闲') + '）'
+        + ' · DeepSeek 官方人民币价';
+      cfgBarEl.appendChild(w);
+    }
   }
 
   // 左侧：信息（turns / 上下文），浅灰纯文字，不是 chip
@@ -1078,7 +1141,6 @@ function renderMeta(){
   if (queue.length) metaEl.appendChild(chip('c-queue', '排队', queue.length, '处理结束后会自动发送'));
   if (lastSavedAt) metaEl.appendChild(chip('c-saved', '已落盘', fmtAge(lastSavedAt).replace('前', '前').trim(), '历史最近一次写盘时间'));
 
-  metaEl.appendChild(chip('c-id', '', '⚙ ' + (CFG.sendOnEnter ? 'Enter 发送' : 'Ctrl+Enter 发送'), '打开设置面板可改'));
   if (!CFG.queueWhileBusy) metaEl.appendChild(chip('c-id', '', '不排队', '处理中按回车会提示稍后再发'));
   if (CFG.maxChars !== 8000) metaEl.appendChild(chip('c-id', '上限', CFG.maxChars, '输入字数上限'));
 
@@ -1201,20 +1263,20 @@ const COMMANDS = [
       if (!sentHistory.length) return sysNote('还没有可重试的消息');
       sendMessage(sentHistory[sentHistory.length - 1]);
     } },
-  { name: '/cd', arg: '<目录>', desc: '切换工作目录（不带参数回 ~ 工作区根）',
+  { name: '/cd', arg: '<目录>', desc: '切换工作目录（不带参数回 ~ = $HOME）',
     run: async (rest) => {
       const dir = (rest || '').trim();
-      // 不带参数 = 回到 ~（工作区根），这是默认路径
+      // 不带参数 = 回到 ~（= $HOME），这是默认路径
       if (!dir) {
         const r0 = await fetch(API + '/api/cd', {method:'POST', headers:{'content-type':'application/json'},
-          body: JSON.stringify({path: '~'})});
+          body: JSON.stringify({path: '~', chat: activeId})});
         const d0 = await r0.json().catch(() => ({}));
         if (!d0.ok) return sysNote(d0.error || '切换失败');
         applyCwd(d0.cwd, d0.shown);
-        return sysNote('已回到 ~ ：' + (d0.shown || d0.cwd));
+        return sysNote('已回到 ~：' + (d0.shown || d0.cwd));
       }
       const r = await fetch(API + '/api/cd', {method:'POST', headers:{'content-type':'application/json'},
-        body: JSON.stringify({path: dir})});
+        body: JSON.stringify({path: dir, chat: activeId})});
       const d = await r.json().catch(() => ({}));
       if (!d.ok) return sysNote(d.error || '切换失败');
       applyCwd(d.cwd, d.shown);
@@ -1286,7 +1348,7 @@ function maybeCommand(){
   if (!m) { hideCmds(); return false; }
   const typed = m[1].toLowerCase();
   const hits = COMMANDS.filter(c => c.name.slice(1).indexOf(typed) === 0);
-  if (!hits.length) { hideCmds(); return false; }
+  if (!hits.length) { cmdList = []; hideCmds(); return false; }
   cmdList = hits;
   if (typed && hits.length === 1) cmdSel = 0;
   return true;
@@ -1320,22 +1382,31 @@ function findAtToken(){
   const pos = input.selectionStart ?? input.value.length;
   const before = input.value.slice(0, pos);
   const BS = String.fromCharCode(92);
-  const m = new RegExp('(^|[^' + BS + 'w@])@([' + BS + 'w./~-]*)$').exec(before);
+  // 字符集含 fzf 扩展语法的符号：' 精确、^ 前缀、$ 后缀、! 排除
+  const Q = String.fromCharCode(39);            // 单引号
+  const m = new RegExp('(^|[^' + BS + 'w@])@([' + BS + 'w./~' + Q + '^$!-]*)$').exec(before);
   if (!m) return null;
   return { start: pos - (m[2].length + 1), query: m[2], end: pos };
 }
 
 /**
- * @ 的路径补全 —— 和 /cd 用同一套语义（相对 cwd，'/' 从根开始，'~' 回工作区根）。
+ * @ 的路径补全 —— 相对 cwd，'/' 从根开始，'~' 回 $HOME。
  * 目录可以一直往里走，文件选中就填成完整路径。
  */
+/** @ 查询的防抖：大目录（如 $HOME）下模糊搜索要几百毫秒，别每敲一下就跑。 */
+let atDebounce = null;
+function refreshAtMenuSoon(){
+  if (atDebounce) clearTimeout(atDebounce);
+  atDebounce = setTimeout(() => { atDebounce = null; refreshAtMenu(); }, 110);
+}
+
 async function refreshAtMenu(){
   const tok = findAtToken();
   if (!tok) { atToken = null; if (cmdList.length === 0) hideCmds(); return; }
   atToken = tok;
   const seq = ++atSeq;
   try {
-    const r = await fetch(API + '/api/files?q=' + encodeURIComponent(tok.query));
+    const r = await fetch(API + '/api/files?q=' + encodeURIComponent(tok.query) + chatQuery());
     const d = await r.json();
     if (seq !== atSeq) return;                 // 已被更新的输入取代
     atHits = (d.items || []).slice(0, 40);
@@ -1411,18 +1482,26 @@ function cdArg(){
 }
 
 /** 输入是 /cd 就实时拉候选目录（预览），不是就收起。 */
+/** /cd 的目录搜索同样防抖。 */
+let cdDebounce = null;
+function refreshCdMenuSoon(){
+  if (cdDebounce) clearTimeout(cdDebounce);
+  cdDebounce = setTimeout(() => { cdDebounce = null; refreshCdMenu(); }, 110);
+}
+
 async function refreshCdMenu(){
   const arg = cdArg();
   if (arg === null) { cdHits = []; return; }
+  cmdList = [];   // 这一屏是目录菜单，不是命令菜单
   // 空参数（只打了 /cd）：列**当前 cwd**的内容（后端按 cwd 处理空 q）
   const q = arg.trim();
   const seq = ++cdSeq;
   try {
-    const r = await fetch(API + '/api/dirs?q=' + encodeURIComponent(q));
+    const r = await fetch(API + '/api/dirs?q=' + encodeURIComponent(q) + chatQuery());
     const d = await r.json();
     if (seq !== cdSeq) return;                 // 已被更新的输入取代
     cdHits = d.dirs || [];
-    cdHint = arg.trim() === '' ? ('cwd ' + (d.shown || d.cwd || '') + ' —— 也可直接打路径') : (d.hint || '');
+    cdHint = arg.trim() === '' ? ((d.shown || d.cwd || '') + ' —— 也可直接打路径') : (d.hint || '');
     if (!cdHits.length) { hideCmds(); return; }
     cdSel = 0;
     renderCdMenu();
@@ -1493,7 +1572,7 @@ function submitInput(pendingMode){
       // 输入是 /cd（带目录参数）时，菜单里对应的是目录候选不是命令候选，
       // cmdSel 可能是别的命令的旧值 —— 直接取精确匹配的 /cd。
       const exact = hits.find(c => c.name === '/' + typed);
-      const pick = (cdHits.length && !cmdList.length && exact) ? exact : (hits[cmdSel] || hits[0]);
+      const pick = exact || hits[Math.min(cmdSel, hits.length - 1)] || hits[0];
       runCommand(pick, m && m[2] || '');
       return;
     }
@@ -1536,9 +1615,12 @@ form.addEventListener('submit', (e) => { e.preventDefault(); submitInput(); });
 input.addEventListener('input', () => {
   autosize(); updateCount(); saveDraft();
   // /cd 的目录预览优先：它自己就是一个带候选的命令
-  if (cdArg() !== null) { refreshCdMenu(); }
-  else if (maybeCommand()) { cmdSel = 0; renderCmds(); }
-  else { refreshAtMenu(); }   // 不在输入 / 命令时看是不是 @ 文件引用
+  // 注意：这里必须把**别的菜单的残留状态**一起清掉。否则从 /c（命令菜单，cmdList 有值）
+  // 继续打成 /cd 时，cmdList 还留着 /clear,/cd,/config 这份旧列表，回车会被
+  // 「命令菜单回车」分支当成 /clear 执行 —— 把整个会话清空（曾经的真 bug）。
+  if (cdArg() !== null) { cmdList = []; atHits = []; refreshCdMenuSoon(); }
+  else if (maybeCommand()) { cmdSel = 0; atHits = []; cdHits = []; renderCmds(); }
+  else { cmdList = []; cdHits = []; refreshAtMenuSoon(); }   // 不在输入 / 命令时看是不是 @ 文件引用
 });
 input.addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return;            // 输入法候选上屏时不误发
@@ -1558,13 +1640,19 @@ input.addEventListener('keydown', (e) => {
     if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); acceptAt(); return; }
     if (e.key === 'Escape') { e.preventDefault(); atHits = []; hideCmds(); return; }
   }
-  if (cmdsEl.classList.contains('on') && cmdList.length) {
+  // 只有「这一屏显示的就是命令菜单」时才接管回车（/cd 目录菜单、@ 菜单各有自己的分支）
+  if (cmdList.length && !cdHits.length && !atHits.length && cmdsEl.classList.contains('on')) {
     if (e.key === 'ArrowDown') { e.preventDefault(); cmdSel = (cmdSel + 1) % cmdList.length; renderCmds(); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); cmdSel = (cmdSel - 1 + cmdList.length) % cmdList.length; renderCmds(); return; }
     if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
       e.preventDefault();
       const m = parseCmd(input.value);
-      runCommand(cmdList[cmdSel] || cmdList[0], m && m[2] || '');
+      const typed = ((m && m[1]) || '').toLowerCase();
+      // 用**当前输入**重新算候选，且完整命令名（如 /cd）优先 —— 绝不拿可能过期的 cmdList 下标去执行
+      const hits = COMMANDS.filter(c => c.name.slice(1).indexOf(typed) === 0);
+      const pick = hits.find(c => c.name === '/' + typed) || hits[Math.min(cmdSel, hits.length - 1)] || hits[0];
+      if (!pick) { hideCmds(); return; }
+      runCommand(pick, (m && m[2]) || '');
       return;
     }
     if (e.key === 'Escape') { e.preventDefault(); hideCmds(); return; }
@@ -1730,15 +1818,34 @@ document.addEventListener('click', (e) => {
 document.getElementById('newchat').addEventListener('click', newChat);
 
 /* ---------- 状态徽标 ---------- */
+/** 成本：token 用量 + 折算金额（后端按 DeepSeek 定价算好的）。 */
+let costStats = null;
+/**
+ * 拉当前**会话**的成本。必须带 ?chat=<activeId>：
+ * 服务端只认自己的 active，前端切会话后不同步过去会显示错的那条。
+ */
+async function refreshCost(){
+  try {
+    const q = activeId ? ('?chat=' + encodeURIComponent(activeId)) : '';
+    const r = await fetch(API + '/api/cost' + q);
+    if (!r.ok) return;
+    const d = await r.json();
+    if (d && d.ok) costStats = d;
+    if (typeof renderCfgBar === 'function') renderCfgBar();
+  } catch (e) { /* 拿不到就不显示 */ }
+}
+
 async function refreshStats(){
   try {
-    const r = await fetch(API + '/api/stats');
+    const q = activeId ? ('?chat=' + encodeURIComponent(activeId)) : '';
+    const r = await fetch(API + '/api/stats' + q);
     if (!r.ok) return;
     const s = await r.json();
     badge.textContent = 'v4 · turns ' + s.turns + (s.busy ? ' · busy' : '') + ' · chats ' + s.chats;
     foot.textContent = 'pid ' + s.pid + ' · 会话 ' + s.chats;
     metaStats = { turns: s.turns || 0, messages: s.messages || 0, chats: s.chats || 0, busy: !!s.busy };
     if (s.persist && s.persist.lastSavedAt) lastSavedAt = s.persist.lastSavedAt;
+    await refreshCost();
     renderMeta();
   } catch (e) { /* 状态徽标失败不影响聊天 */ }
 }
@@ -1750,7 +1857,6 @@ applySettings();
 /** 启动：URL 里有 /chat/<id> 就选它，否则用服务端的 active。 */
 async function boot(){
   await loadSettings();
-  loadCwd();
   const fromUrl = routeChatId();
   if (fromUrl) {
     activeId = fromUrl;
@@ -1762,6 +1868,9 @@ async function boot(){
     activeId = fromUrl;
     await refreshHistory(false);
   }
+  // cwd 是 per-chat 的 —— 得等 activeId 定下来再拉（原来在 refreshHistory 之前调，
+  // 那时候 activeId 还是 null，拿的是服务端 active 的，会张冠李戴）
+  await loadCwd();
   syncRoute(true);
 }
 boot();
@@ -1774,6 +1883,8 @@ window.addEventListener('popstate', () => {
   activeId = id;
   renderChats();
   refreshHistory(false);
+  refreshCost();            // 后退/前进换会话，成本也要跟着换
+  loadCwd();                // cwd 也是 per-chat 的
 });
 `;
 
@@ -1832,4 +1943,3 @@ ${boot}<script>${SCRIPT}</script>
 </body>
 </html>`;
 }
-

@@ -81,8 +81,11 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 
 ## `/cd` 工作目录
 
-输入框里打 `/cd <目录>` 切换 agent 的工作目录。`state.cwd` 存的是**真实绝对路径**，
-默认 **$HOME**（`/cd` 不带参数回到它）。`~` 就是 $HOME：
+输入框里打 `/cd <目录>` 切换 agent 的工作目录。**cwd 是 per-chat 的** ——
+存在 `state.cwdByChat[chatId]`，每个会话各有一份（默认 **$HOME**，`/cd` 不带参数回到它）。
+切换会话时页面会重新拉该会话的 cwd，`/cd` 只改当前这条会话的。
+
+`~` 就是 $HOME：
 
 ```
 /cd ~                -> ~            ($HOME)
@@ -91,14 +94,38 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 /cd app              -> 相对当前 cwd
 ```
 
-- `GET /api/cwd` → `{ok, cwd, shown, home, root}`（`shown` 是显示串：$HOME→`~`，$HOME 下→`~/x`）
-- `POST /api/cd` `{path}` → `{ok, cwd, shown, from, fromShown}`；空 `path` = 回 $HOME；不存在 404、是文件 400
+- `GET /api/cwd?chat=<id>` → `{ok, chatId, cwd, shown, home, root}`（`shown` 是显示串：$HOME→`~`，$HOME 下→`~/x`）
+- `POST /api/cd` `{path, chat}` → `{ok, chatId, cwd, shown, from, fromShown}`；空 `path` = 回 $HOME；不存在 404、是文件 400
+- `/api/files?chat=` / `/api/dirs?chat=` 也按该会话的 cwd 解析（不传就退回服务端 active 的）
 - 之后 `run` 里 `fs.read` / `fs.write` / `fs.delete` / `fs.list` 的**相对路径按 cwd 解析**：
   - **工作区内**（`…/workspace/…`）仍走 host.workspace（路径还是 `/agent/x.ts` 这种相对形式）
   - **工作区外**（`$HOME`、`/tmp` 等）直读 node:fs —— 所以 `/cd ~` 之后确实能读写家目录
   - `fs.cwd` / `fs.home` / `fs.root` 能看到当前位置
 - 老版本存的「工作区相对」cwd（`/`、`/app`）会在读取时自动迁移成真实绝对路径
 - 页面在配置条左侧**常显** `cwd ~` / `cwd ~/live-system/workspace/app`
+
+## `@` 文件引用（fzf 模糊搜索）
+
+输入框里打 `@` 会在**当前 cwd 下递归**做 fzf 风格的模糊搜索（用 [npm:fzf](https://www.npmjs.com/package/fzf) 的 `extendedMatch`，不自己写打分）：
+
+| 输入 | 含义 |
+|---|---|
+| `@rtes` | 模糊匹配（能命中 `app/routes.ts`） |
+| `@ap/rtes` | 连相对路径一起匹配 |
+| `@'routes` | `'` 精确子串 |
+| `@^agent` | `^` 前缀 |
+| `@.ts$` | `$` 后缀 |
+| `@!ts` | `!` 排除 |
+
+- 打 `@` 不带词 / 以 `/` 结尾 → 还是**列目录**（`..` 在，可一层层走）
+- 目录部分不存在（如 `@ap/rtes`）→ 退回 cwd，整串当搜索词、匹配相对路径
+- 候选来自 `GET /api/files?q=`（递归深度 ≤5、≤3000 个候选，跳过 `node_modules` / `.git` 等）
+- 选中后写进输入框的是**显示路径**（相对 / `~` / 绝对，跟着你输入的形式走），
+  `title` 上是完整绝对路径
+- 前端 `refreshAtMenu` 有 110ms 防抖（`$HOME` 这种大目录搜一次 ~300ms）
+
+> **`/cd`（`GET /api/dirs`）不做模糊搜索** —— 它还是 ls 语义：目录存在就列它，
+> 不存在就退到父目录做**名字前缀过滤**（`/cd ap` → `app`、`apps`）。
 
 ## HTTP 接口
 

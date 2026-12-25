@@ -34,6 +34,8 @@ import * as fs from 'node:fs/promises';
 import * as nodePath from 'node:path';
 import * as os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { Fzf, extendedMatch } from 'npm:fzf@0.5.2';
+import { PRICE, CURRENCY, isPeakNow } from '../agent/llm.ts';
 
 /** 工作区根目录（/api/files 列文件用）。 */
 const ROOT = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), '..');
@@ -74,40 +76,57 @@ function homeDir() {
 }
 
 /**
- * 当前工作目录（state.cwd）：**真实绝对路径**，默认 $HOME。
- * 允许跑到工作区之外（/cd 可以走到 $HOME 或任何存在的目录）。
+ * **每个会话各自的 cwd**：state.cwdByChat[chatId]（真实绝对路径）；没设过 -> $HOME。
+ * 以前是全局的 state.cwd —— 切换对话不会切 cwd，这是设计问题。
  */
-function currentCwd() {
-  const v = g.state?.cwd;
-  const raw = typeof v === 'string' && v ? v : '';
+function cwdOf(chatId) {
+  const v = chatId ? g.state?.cwdByChat?.[chatId] : "";
+  const raw = typeof v === "string" && v ? v : "";
   if (!raw) return homeDir();
-  if (raw === homeDir() || raw.startsWith(homeDir() + '/')) return raw;
-  // 迁移：老版本存的是「工作区相对」路径（如 '/'、'/app'）—— 转成真实绝对路径
-  if (raw.startsWith('/') ) {
-    const migrated = raw === '/' ? ROOT : nodePath.join(ROOT, raw.slice(1));
+  if (raw === homeDir() || raw.startsWith(homeDir() + "/")) return raw;
+  // 兼容超老的「工作区相对」值（/app）—— 转成真实路径
+  if (raw.startsWith("/")) {
+    const migrated = raw === "/" ? ROOT : nodePath.join(ROOT, raw.slice(1));
     if (nodePath.resolve(migrated) !== raw) {
-      g.state.cwd = migrated;
+      if (chatId && g.state?.cwdByChat) g.state.cwdByChat[chatId] = migrated;
       return migrated;
     }
   }
   return raw;
 }
 
-/**
- * 解析 /cd 的路径参数成**真实绝对路径**：
- *   '~' / '~/x'  -> $HOME / $HOME/x
- *   '/x'         -> /x（真实绝对路径）
- *   其它         -> 相对当前 cwd
- * 折叠 . 和 ..
- */
-function resolveCwd(p) {
-  let raw = String(p ?? '').trim();
-  if (raw === '~') raw = homeDir();
-  else if (raw.startsWith('~/')) raw = nodePath.join(homeDir(), raw.slice(2));
-  const joined = raw.startsWith('/') ? raw : nodePath.join(currentCwd(), raw || '.');
-  return nodePath.resolve(joined);
+/** 一次性迁移：把老的全局 state.cwd 归给当时 active 的那个会话。 */
+function ensureCwdMap() {
+  g.state ??= {};
+  if (g.state.cwdByChat) return;
+  g.state.cwdByChat = {};
+  const old = g.state.cwd;
+  const id = g.state.chats?.active;
+  if (typeof old === "string" && old && id) g.state.cwdByChat[id] = old;
 }
 
+/** 当前请求的 cwd：给了 chatId 就用那个会话的，否则用服务端 active 的。 */
+function currentCwd(chatId) {
+  ensureCwdMap();
+  const id = chatId && chatsMod.alive(String(chatId)) ? String(chatId) : g.state.chats?.active;
+  return cwdOf(id);
+}
+
+/**
+ * 解析 /cd 的路径参数成**真实绝对路径**：
+ *   "~" / "~/x"  -> $HOME / $HOME/x
+ *   "/x"         -> /x（真实绝对路径）
+ *   其它         -> 相对 baseCwd（缺省 = 当前会话的 cwd）
+ * 折叠 . 和 ..
+ */
+function resolveCwd(p, baseCwd) {
+  let raw = String(p ?? "").trim();
+  if (raw === "~") raw = homeDir();
+  else if (raw.startsWith("~/")) raw = nodePath.join(homeDir(), raw.slice(2));
+  const base = baseCwd || currentCwd();
+  const joined = raw.startsWith("/") ? raw : nodePath.join(base, raw || ".");
+  return nodePath.resolve(joined);
+}
 /** 显示用：$HOME 显示成 '~'，$HOME 之下显示成 '~/x'，其它原样（真实绝对路径）。 */
 function displayCwd(p) {
   const abs = p || currentCwd();
@@ -138,6 +157,21 @@ function displayCwd(p) {
  * 打了一半的名字会自动退到父目录做前缀过滤。
  * dirsOnly=true 只列目录（/cd 用）；否则文件和目录都列（@ 用）。
  */
+/** 模糊搜索跳过这些目录名（太重，且几乎不会是手写代码）。 */
+const SKIP_DIRS = new Set(['node_modules', '.git', '.cache', 'dist', 'build', '.next', 'coverage', 'target', '.venv', '__pycache__']);
+const FUZZY_MAX_DEPTH = 5;
+const FUZZY_MAX_CANDIDATES = 3000;
+
+/**
+ * 路径补全（@ 和 /cd 共用）：
+ *   q = '' / '~' / 以 '/' 结尾  -> 列这个目录（ls 语义，和以前一样）
+ *   q 是个不存在的目录           -> 退到父目录，把最后一段当搜索词
+ *   q = 'term' 或 'dir/term'    -> 在 cwd（或 dir）下**递归模糊搜索**
+ *
+ * 模糊搜索用 npm:fzf 的 extendedMatch（fzf 的 JS 移植）——
+ * 支持 fzf 扩展语法：'exact、^前缀、后缀$、!排除，空格 = AND；
+ * 打分也是 fzf 那套（连续/词边界加分，smart-case）。
+ */
 async function listWorkspacePath(
   q,
   cwd,
@@ -145,51 +179,122 @@ async function listWorkspacePath(
 ) {
   const raw = String(q ?? '').trim();
   const dirsOnly = opts.dirsOnly === true;
-  let base;
-  let leaf = '';
-  if (raw === '~') base = homeDir();
-  else if (raw === '') base = cwd || homeDir();
-  else base = resolveCwd(raw);
 
-  let st = null;
-  try { st = await fs.stat(base); } catch { st = null; }
-  // 不是已存在的目录（可能打了半个名字）-> 退到父目录 + 前缀过滤
-  if (!st || !st.isDirectory()) {
-    const cut = base.lastIndexOf('/');
-    leaf = base.slice(cut + 1);
-    base = cut <= 0 ? '/' : base.slice(0, cut);
+  // 1) 拆「目录部分 + 搜索词」。以 / 结尾（或空 / ~）= 只想列目录，不是搜索。
+  let dirPart = '';
+  let term = '';
+  if (raw === '' || raw === '~' || raw.endsWith('/')) {
+    dirPart = raw;
+  } else {
+    const cut = raw.lastIndexOf('/');
+    if (cut < 0) term = raw;
+    else { dirPart = raw.slice(0, cut + 1); term = raw.slice(cut + 1); }
   }
-  const out = [];
-  // 「上一层」：base 不是根、且没在做前缀过滤时，给一个可以回去的入口
-  if (base !== '/' && !leaf) {
-    out.push({ path: base.slice(0, base.lastIndexOf('/')) || '/', name: '..', dir: true });
-  }
-  try {
-    const ents = await fs.readdir(base, { withFileTypes: true });
-    for (const e of ents) {
-      const name = String(e.name);
-      if (name === 'node_modules') continue;
-      const isDir = !!e.isDirectory?.();
-      if (dirsOnly && !isDir) continue;
-      if (leaf && !name.toLowerCase().startsWith(leaf.toLowerCase())) continue;
-      // 只有没在做前缀过滤时才隐藏点文件（打 . 的时候要能看到）
-      if (name.startsWith('.') && !leaf.startsWith('.')) continue;
-      out.push({ path: (base === '/' ? '/' : base + '/') + name, name, dir: isDir });
-    }
-  } catch { /* 读不了就当空 */ }
-  out.sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : (a.dir ? -1 : 1)));
-  // 给每项补一个「显示路径」rel —— 形式跟着用户输入走（像 bash 补全那样）：
-  //   @/ho        -> /home/...     （输入绝对路径 -> 显示绝对路径）
-  //   @~/ag       -> ~/agent/...   （输入带 ~ -> 显示也带 ~）
-  //   @age / @../ap -> agent、../app（相对输入 -> 显示相对）
-  // 选中时仍然用真实绝对路径 path（写进输入框 / 传给 fs）。
-  const qs = String(q ?? '').trim();
-  const style = (qs === '~' || qs.startsWith('~/')) ? 'tilde'
-    : qs.startsWith('/') ? 'abs'
+  let base = dirPart === '' ? (cwd || homeDir()) : resolveCwd(dirPart, cwd);
+
+  // 显示形式跟着输入走（绝对/~/相对）
+  const style = (raw === '~' || raw.startsWith('~/')) ? 'tilde'
+    : raw.startsWith('/') ? 'abs'
     : 'rel';
   const home = homeDir();
+
+  // —— /cd（dirsOnly）：**不做模糊搜索**，就是 ls ——
+  //    目标目录存在就列它；不存在就退到父目录做「名字前缀过滤」（老行为）。
+  if (dirsOnly) {
+    let db = resolveCwd(raw, cwd);            // '' -> cwd；'~' -> $HOME；'/x' -> /x
+    let leaf = '';
+    let st0 = null;
+    try { st0 = await fs.stat(db); } catch { st0 = null; }
+    if (!st0 || !st0.isDirectory()) {
+      const cut = db.lastIndexOf('/');
+      leaf = db.slice(cut + 1);
+      db = cut <= 0 ? '/' : db.slice(0, cut);
+    }
+    const res = [];
+    if (!leaf && db !== '/') {
+      res.push({ path: db.slice(0, db.lastIndexOf('/')) || '/', name: '..', dir: true });
+    }
+    try {
+      const ents = await fs.readdir(db, { withFileTypes: true });
+      for (const e of ents) {
+        const name = String(e.name);
+        if (name === 'node_modules') continue;
+        if (!e.isDirectory?.()) continue;                       // /cd 只列目录
+        if (leaf && !name.toLowerCase().startsWith(leaf.toLowerCase())) continue;
+        if (name.startsWith('.') && !raw.includes('.')) continue;
+        res.push({ path: (db === '/' ? '/' : db + '/') + name, name, dir: true });
+      }
+    } catch { /* 读不了就当空 */ }
+    res.sort((a, b) => (a.name === '..' ? -1 : b.name === '..' ? 1 : a.name.localeCompare(b.name)));
+    for (const it of res) it.rel = displayFor(it, style, home, cwd || home);
+    return { items: res.slice(0, 60), base: db, leaf, style, mode: 'ls' };
+  }
+
+  let out = [];
+
+  // 2) 没搜索词：列目录
+  if (!term) {
+    let st = null;
+    try { st = await fs.stat(base); } catch { st = null; }
+    if (st && st.isDirectory()) {
+      // 「上一层」入口
+      if (base !== '/') {
+        out.push({ path: base.slice(0, base.lastIndexOf('/')) || '/', name: '..', dir: true });
+      }
+      try {
+        const ents = await fs.readdir(base, { withFileTypes: true });
+        for (const e of ents) {
+          const name = String(e.name);
+          if (name === 'node_modules') continue;
+          const isDir = !!e.isDirectory?.();
+          if (dirsOnly && !isDir) continue;
+          // 默认不列隐藏项（输入里出现 . 时才显示）
+          if (name.startsWith('.') && !raw.includes('.')) continue;
+          out.push({ path: (base === '/' ? '/' : base + '/') + name, name, dir: isDir });
+        }
+      } catch { /* 读不了就当空 */ }
+      out.sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : (a.dir ? -1 : 1)));
+    } else {
+      // 目录不存在 -> 把最后一段当搜索词，退到父目录去模糊搜
+      const cut = base.lastIndexOf('/');
+      term = base.slice(cut + 1);
+      base = cut <= 0 ? '/' : base.slice(0, cut);
+    }
+  }
+
+  // 3) 有搜索词：递归收集候选，交给 fzf 模糊匹配
+  if (term) {
+    // 目录部分不存在（比如打的是 @ap/rtes）：退回 cwd，整串当搜索词，
+    // 并让 fzf 去匹配**相对路径**（这样 ap/rtes 能命中 app/routes.ts）。
+    let st = null;
+    try { st = await fs.stat(base); } catch { st = null; }
+    if (!st || !st.isDirectory()) { base = cwd || homeDir(); term = raw; }
+    const cands = [];
+    const walk = async (dir, depth, relPrefix) => {
+      if (depth > FUZZY_MAX_DEPTH || cands.length >= FUZZY_MAX_CANDIDATES) return;
+      let ents = [];
+      try { ents = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+      for (const e of ents) {
+        const name = String(e.name);
+        if (SKIP_DIRS.has(name)) continue;
+        if (name.startsWith('.') && !term.startsWith('.')) continue;
+        const isDir = !!e.isDirectory?.();
+        const abs = dir === '/' ? '/' + name : dir + '/' + name;
+        const rel = relPrefix ? relPrefix + '/' + name : name;
+        if (!dirsOnly || isDir) cands.push({ path: abs, name, dir: isDir, relToBase: rel });
+        if (isDir) await walk(abs, depth + 1, rel);
+      }
+    };
+    await walk(base, 0, '');
+    if (cands.length) {
+      const fzf = new Fzf(cands, { limit: 60, match: extendedMatch, selector: (x) => x.relToBase });
+      out = fzf.find(term).map((r) => r.item);
+    }
+  }
+
+  // 4) 显示用路径（相对 cwd / ~ / 绝对，跟着输入风格）
   for (const it of out) it.rel = displayFor(it, style, home, cwd || home);
-  return { items: out.slice(0, 60), base, leaf, style };
+  return { items: out.slice(0, 60), base, leaf: term, style };
 }
 
 /** 按输入风格给出一项该显示成什么。 */
@@ -222,12 +327,24 @@ async function listWorkspaceDirs(q: string, cwd: string): Promise<Array<{ path: 
 }
 
 /** 候选菜单顶部那句提示：告诉你这个列表是相对哪儿算的。 */
-function previewHint(q: string): string {
+/** /cd 的提示：它是 ls（前缀匹配），不是模糊搜索。 */
+function lsHint(q: string): string {
   const raw = String(q ?? '').trim();
+  if (!raw) return '相对当前目录；~ 回 $HOME';
   if (raw === '~') return '~ = $HOME';
   if (raw.startsWith('~/')) return '从 $HOME 开始';
   if (raw.startsWith('/')) return '真实绝对路径';
+  return '相对当前目录（前缀匹配）';
+}
+
+function previewHint(q: string): string {
+  const raw = String(q ?? '').trim();
   if (!raw) return '相对当前目录；~ 回 $HOME';
+  if (raw === '~') return '~ = $HOME';
+  // 不以 / 结尾 = 在模糊搜索（用 fzf 扩展语法）
+  if (!raw.endsWith('/')) return "模糊搜索：'精确 ^前缀 后缀$ !排除";
+  if (raw.startsWith('~/')) return '从 $HOME 开始';
+  if (raw.startsWith('/')) return '真实绝对路径';
   return '相对当前目录';
 }
 
@@ -348,6 +465,67 @@ function stripBase(pathname: string): string | null {
   return null;
 }
 
+/** 价格 / 时段判断在 agent/llm.ts 里（和 recordUsage 记账共用同一份）。 */
+
+function costOf(c, peak) {
+  const prompt = Number(c?.prompt ?? 0);
+  const completion = Number(c?.completion ?? 0);
+  let hit = Number(c?.hit ?? 0);
+  let miss = Number(c?.miss ?? 0);
+  if (!hit && !miss) miss = prompt;                        // 老数据：全按未命中算
+  else if (hit + miss < prompt) miss = prompt - hit;       // 对齐一下总数
+  const cacheRate = prompt > 0 ? hit / prompt : 0;
+
+  // recordUsage 里已经按「**这次调用发生那一刻**的时段」把钱算好了，
+  // 这里直接累加值 —— 不能拿当前时段去重算历史（过了高峰账就变了）。
+  if (c && typeof c.cny === 'number' && c.cny > 0) {
+    const hitCny = Number(c.hitCny ?? 0);
+    const missCny = Number(c.missCny ?? 0);
+    const completionCny = Number(c.completionCny ?? 0);
+    return { hit, miss, hitCny, missCny, promptCny: hitCny + missCny, completionCny, cny: c.cny, cacheRate };
+  }
+
+  // 兜底（老数据没记钱）：按当前时段重算
+  const band = peak ? 'peak' : 'off';
+  const hitCny = (hit / 1e6) * PRICE.inHit[band];
+  const missCny = (miss / 1e6) * PRICE.inMiss[band];
+  const completionCny = (completion / 1e6) * PRICE.out[band];
+  const promptCny = hitCny + missCny;
+  return { hit, miss, hitCny, missCny, promptCny, completionCny, cny: promptCny + completionCny, cacheRate };
+}
+
+/** 成本汇总：总计 + 当前会话 + 价格表（前端显示用）。 */
+function costSummary(chatId) {
+  const empty = { calls: 0, prompt: 0, completion: 0, hit: 0, miss: 0, estimated: 0 };
+  const c = g.state?.cost ?? empty;
+  const peak = isPeakNow();
+  const total = costOf(c, peak);
+  // 哪条会话的成本：**参数优先**（前端切换会话时传 activeId），
+  // 否则退回服务端记录的 active —— 之前只认服务端 active，
+  // 前端切到别的会话后显示的仍是旧会话的成本。
+  const stored = chatsMod.store().active;
+  const active = chatId && chatsMod.alive(String(chatId)) ? String(chatId) : stored;
+  const byChat = g.state?.costByChat ?? {};
+  const cur = byChat[active] ?? empty;
+  const curCost = costOf(cur, peak);
+  const pack = (c, cost) => ({
+    calls: c.calls ?? 0,
+    prompt: c.prompt ?? 0,
+    completion: c.completion ?? 0,
+    tokens: (c.prompt ?? 0) + (c.completion ?? 0),
+    estimatedTimes: c.estimated ?? 0,
+    ...cost,
+  });
+  return {
+    chatId: active,
+    peak,
+    currency: CURRENCY,
+    price: PRICE,
+    total: pack(c, total),
+    chat: pack(cur, curCost),
+  };
+}
+
 export async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   // 首次请求前从磁盘恢复会话历史（只做一次；失败不抛，沿用内存状态）
   if (!persist.stats().loaded) await persist.load();
@@ -399,9 +577,20 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // 成本统计：token 用量 + 折算金额（DeepSeek deepseek-flash 定价）
+  if (method === 'GET' && path === '/api/cost') {
+    const chatId = parseUrl(req).searchParams.get('chat') || undefined;
+    json(res, 200, { ok: true, ...costSummary(chatId) });
+    return;
+  }
+
   if (method === 'GET' && path === '/api/stats') {
-    const active = chatsMod.store().active;
+    // 同 /api/cost：前端会传 ?chat=<activeId>，否则用服务端 active
+    // （服务端 active 不会因前端切会话而变，之前 turns/上下文 显示的是别的会话）
+    const qchat = parseUrl(req).searchParams.get('chat') || undefined;
+    const active = qchat && chatsMod.alive(String(qchat)) ? String(qchat) : chatsMod.store().active;
     json(res, 200, {
+      chatId: active,
       messages: (g.state?.conv?.[active]?.messages ?? []).length,
       turns: chatsMod.get(active)?.turns?.length ?? 0,
       chats: chatsMod.list().length,
@@ -471,48 +660,55 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // 当前工作目录：/cd 命令改它，fs 的相对路径按它解析（真实绝对路径）
+  // 当前工作目录（**按会话**）：/cd 改它，fs 的相对路径按它解析
   if (method === 'GET' && path === '/api/cwd') {
-    const cwd = currentCwd();
-    json(res, 200, { ok: true, cwd, shown: displayCwd(cwd), home: homeDir(), root: ROOT });
+    const qchat = parseUrl(req).searchParams.get('chat') || undefined;
+    const cwd = currentCwd(qchat);
+    json(res, 200, { ok: true, chatId: qchat || g.state?.chats?.active, cwd, shown: displayCwd(cwd), home: homeDir(), root: ROOT });
     return;
   }
   if (method === 'POST' && path === '/api/cd') {
     const body = await readJson(req);
+    ensureCwdMap();
+    // 改哪个会话的 cwd：body.chat 优先，否则服务端 active
+    const chatId = body?.chat && chatsMod.alive(String(body.chat)) ? String(body.chat) : g.state.chats?.active;
     const raw = String(body?.path ?? body?.dir ?? '').trim();
-    // 空参数 = 回 ~（$HOME）
-    const target = raw ? resolveCwd(raw) : homeDir();
+    const from = currentCwd(chatId);
+    // 空参数 = 回 ~（$HOME）；相对路径以该会话的 cwd 为基准
+    const target = raw ? resolveCwd(raw, from) : homeDir();
     let stat: any = null;
     try { stat = await fs.stat(target); } catch { stat = null; }
     if (!stat) {
-      json(res, 404, { ok: false, error: '没有这个目录：' + displayCwd(target), cwd: currentCwd(), shown: displayCwd(currentCwd()) });
+      json(res, 404, { ok: false, error: '没有这个目录：' + displayCwd(target), cwd: from, shown: displayCwd(from) });
       return;
     }
     if (!stat.isDirectory()) {
-      json(res, 400, { ok: false, error: '这是一个文件，不是目录：' + displayCwd(target), cwd: currentCwd(), shown: displayCwd(currentCwd()) });
+      json(res, 400, { ok: false, error: '这是一个文件，不是目录：' + displayCwd(target), cwd: from, shown: displayCwd(from) });
       return;
     }
-    const from = currentCwd();
-    g.state ??= {};
+    g.state.cwdByChat[chatId] = target;
+    // 运行时镜像：tools 里的 fs.cwd() 读 state.cwd（ask 开始时也会被重设一次）
     g.state.cwd = target;
     persist.markDirty();
-    json(res, 200, { ok: true, cwd: target, shown: displayCwd(target), from, fromShown: displayCwd(from) });
+    json(res, 200, { ok: true, chatId, cwd: target, shown: displayCwd(target), from, fromShown: displayCwd(from) });
     return;
   }
 
   // 目录列表：给 /cd 的候选菜单用（只列目录，含一个 .. 上一层）
   if (method === 'GET' && path === '/api/dirs') {
     try {
-      const q = String(parseUrl(req).searchParams.get('q') ?? '').trim();
-      const r = await listWorkspacePath(q, currentCwd(), { dirsOnly: true });
+      const qs2 = parseUrl(req).searchParams;
+      const q = String(qs2.get('q') ?? '').trim();
+      const ccwd = currentCwd(qs2.get('chat') || undefined);
+      const r = await listWorkspacePath(q, ccwd, { dirsOnly: true });
       json(res, 200, {
         ok: true,
-        cwd: currentCwd(),
-        shown: displayCwd(currentCwd()),
+        cwd: ccwd,
+        shown: displayCwd(ccwd),
         base: r.base,
         leaf: r.leaf,
         style: r.style,
-        hint: previewHint(q),
+        hint: lsHint(q),
         dirs: r.items.map((x) => ({ path: x.path, name: x.name, rel: x.rel })),
       });
     } catch (error) {
@@ -525,13 +721,15 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
   // 路径补全（@ 用）：和 /cd 同一套逻辑 —— 相对 cwd，'/' 从根开始，'~' 回根
   if (method === 'GET' && path === '/api/files') {
     try {
-      const q = String(parseUrl(req).searchParams.get('q') ?? '').trim();
-      const dirsOnly = parseUrl(req).searchParams.get('dirs') === '1';
-      const r = await listWorkspacePath(q, currentCwd(), { dirsOnly });
+      const qs3 = parseUrl(req).searchParams;
+      const q = String(qs3.get('q') ?? '').trim();
+      const dirsOnly = qs3.get('dirs') === '1';
+      const ccwd = currentCwd(qs3.get('chat') || undefined);
+      const r = await listWorkspacePath(q, ccwd, { dirsOnly });
       json(res, 200, {
         ok: true,
-        cwd: currentCwd(),
-        shown: displayCwd(currentCwd()),
+        cwd: ccwd,
+        shown: displayCwd(ccwd),
         base: r.base,
         leaf: r.leaf,
         style: r.style,
@@ -686,6 +884,9 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     // 注意：ask 每次开头都会把 state.messages 当上下文用，这里按会话换掉
     const conv = convMessages(chat.id);
     g.state.messages = conv;
+    // 这一轮用的 cwd = **该会话自己的 cwd**（tools 里的 fs.cwd() 读 state.cwd）
+    ensureCwdMap();
+    g.state.cwd = currentCwd(chat.id);
 
     busy.value = true;
     busy.chat = chat.id;
@@ -694,7 +895,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     try {
       const main = await mainHandle();
       // ask 边跑边把事件推给 send，跑完返回 turn（含 steps），放进历史供刷新后重放
-      const turn = await main.ask(message, { onEvent: send });
+      const turn = await main.ask(message, { onEvent: send, chatId: chat.id });
       if (turn && typeof turn === 'object') chat.turns.push(turn);
       else chat.turns.push({ role: 'assistant', content: String(turn ?? ''), ts: NOW(), steps: [] });
       // ask 的 state.messages 就是 conv（同一数组），落回去即可

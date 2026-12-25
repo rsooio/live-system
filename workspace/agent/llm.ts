@@ -105,29 +105,49 @@ export function messageCitations(message: any): Array<{ url: string; title: stri
   return out;
 }
 
+/**
+ * 粗略估算 token 数（plain 模式 host.llm.complete 不返回 usage）。
+ * 经验值：中文约 1.5 字/token，英文约 4 字符/token；这里统一按「字符数 / 3」粗估。
+ * 只用于显示成本量级，不要当账单依据。
+ */
+export function estimateTokens(text: unknown): number {
+  const s = typeof text === 'string' ? text : JSON.stringify(text ?? '');
+  if (!s) return 0;
+  let cjk = 0;
+  for (const ch of s) if (ch.charCodeAt(0) > 0x2e80) cjk++;
+  const rest = s.length - cjk;
+  return Math.round(cjk / 1.5 + rest / 4);
+}
+
+/** 估算一次调用的 usage（messages + tools 算输入，message 算输出）。 */
+export function estimateUsage(messages: any[], tools: any[], message: any) {
+  const inText = JSON.stringify(messages ?? []) + JSON.stringify(tools ?? []);
+  const outText = JSON.stringify(message ?? '');
+  return {
+    prompt_tokens: estimateTokens(inText),
+    completion_tokens: estimateTokens(outText),
+    estimated: true,
+  };
+}
+
 export async function complete(
   messages: any[],
   tools: any[],
   opts: CompleteOpts = {},
-): Promise<{ message: any; serverSearch: boolean }> {
+): Promise<{ message: any; serverSearch: boolean; usage: any }> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const serverSearch = opts.mode === 'server';
 
-  if (!serverSearch) {
-    const message = await withDeadline(
-      Promise.resolve((globalThis as any).host.llm.complete(messages, tools)),
-      timeoutMs,
-      opts.signal,
-      'host.llm.complete',
-    );
-    return { message, serverSearch: false };
-  }
-
+  // 两种模式都自己发请求 —— 只有自己发的请求才拿得到 usage（含缓存命中数）。
+  //   之前 plain 走 host.llm.complete，它只回 message，usage 全丢了，
+  //   于是成本只能全按「缓存未命中」的贵价估 —— 算不准缓存。
   const body: any = {
     model: MODEL,
-    thinking: { type: 'enabled' },
-    tools: [...tools, { type: 'deepseek_web_search' }],
     messages,
+    ...(tools?.length ? { tools, tool_choice: 'auto' } : {}),
+    ...(serverSearch
+      ? { thinking: { type: 'enabled' }, tools: [...tools, { type: 'deepseek_web_search' }] }
+      : {}),
     ...(opts.extra ?? {}),
   };
 
@@ -158,9 +178,74 @@ export async function complete(
     const data = JSON.parse(text);
     const message = data?.choices?.[0]?.message;
     if (!message) throw new Error('unexpected DeepSeek response: ' + text.slice(0, 300));
-    return { message, serverSearch: true };
+    const usage = normalizeUsage(data?.usage) ?? estimateUsage(messages, tools, message);
+    return { message, serverSearch, usage };
   } finally {
     clearTimeout(timer);
     if (opts.signal) opts.signal.removeEventListener('abort', onOuterAbort);
   }
+}
+
+/**
+ * 把 DeepSeek 的 usage 归一成我们用的字段（含缓存命中）。
+ * DeepSeek 返回：prompt_tokens / completion_tokens /
+ *                prompt_cache_hit_tokens / prompt_cache_miss_tokens
+ */
+export function normalizeUsage(u: any) {
+  if (!u) return null;
+  const prompt = Number(u.prompt_tokens ?? 0) || 0;
+  const completion = Number(u.completion_tokens ?? 0) || 0;
+  // 缓存命中数：优先用 DeepSeek 的字段；没有就当 0（全按未命中算，宁可高估）
+  const hit = Number(u.prompt_cache_hit_tokens ?? u.cache_hit_tokens ?? 0) || 0;
+  const miss = Number(u.prompt_cache_miss_tokens) || Math.max(0, prompt - hit);
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    cache_hit_tokens: Math.min(hit, prompt),
+    cache_miss_tokens: Math.max(0, Math.min(miss, prompt)),
+    estimated: false,
+  };
+}
+
+/**
+ * DeepSeek deepseek-flash 价格（**人民币** / 百万 tokens，官方价格页）：
+ *   输入(缓存命中) 空闲 ¥0.02 / 高峰 ¥0.04
+ *   输入(未命中)   空闲 ¥1    / 高峰 ¥2
+ *   输出          空闲 ¥4    / 高峰 ¥8
+ * 高峰 = 北京时间 周一~周五 9:00-12:00、14:00-18:00；其余（含周末）空闲。
+ */
+export const PRICE = {
+  inHit: { peak: 0.04, off: 0.02 },
+  inMiss: { peak: 2, off: 1 },
+  out: { peak: 8, off: 4 },
+};
+
+/** 货币：人民币。 */
+export const CURRENCY = { code: 'CNY', symbol: '¥' };
+
+/** 现在（按北京时间）是不是高峰时段。 */
+export function isPeakNow(now) {
+  const bj = new Date((now ?? Date.now()) + 8 * 3600 * 1000);   // 以 UTC 表示为北京时间
+  const wd = bj.getUTCDay();                                    // 0=周日
+  if (wd === 0 || wd === 6) return false;                       // 周末全天空闲
+  const h = bj.getUTCHours();
+  return (h >= 9 && h < 12) || (h >= 14 && h < 18);
+}
+
+/**
+ * 一次调用的 usage 折算成人民币 —— **按调用发生那一刻的时段**算。
+ * 不能按「现在的时段」重算历史：过了高峰再打开页面，账会变。
+ */
+export function usageCost(usage, peak) {
+  const band = peak ? 'peak' : 'off';
+  const prompt = Number(usage?.prompt_tokens ?? 0) || 0;
+  const completion = Number(usage?.completion_tokens ?? 0) || 0;
+  const hit = Number(usage?.cache_hit_tokens ?? 0) || 0;
+  let miss = Number(usage?.cache_miss_tokens ?? 0) || 0;
+  if (!hit && !miss) miss = prompt;                      // 没缓存数据 -> 全按未命中
+  else if (hit + miss < prompt) miss = prompt - hit;
+  const hitCny = (hit / 1e6) * PRICE.inHit[band];
+  const missCny = (miss / 1e6) * PRICE.inMiss[band];
+  const completionCny = (completion / 1e6) * PRICE.out[band];
+  return { hit, miss, prompt, completion, hitCny, missCny, completionCny, cny: hitCny + missCny + completionCny };
 }
