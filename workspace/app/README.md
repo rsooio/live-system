@@ -1,13 +1,13 @@
 # /app — agent 交互应用
 
 一个可以日常使用的本地 agent 聊天界面：左边是会话列表，右边是对话与工具调用，
-所有内容跑在同一个 Node 进程里，和模块加载器、工作区文件系统共享 `globalThis`。
+所有内容跑在同一个 Node 进程里，和单一命名空间的实时定义共享 `globalThis`。
 
 ## 快速开始
 
 ```bash
 # 1) 起服务（默认 3456；被占用会自动顺延到后续空闲端口，实际端口见返回的 url）
-npm run play                      # 若 /app/boot.ts 存在会自动拉起交互应用
+npm run play                      # main() 会自动拉起交互应用
 
 # 2) 打开浏览器
 open http://127.0.0.1:3456
@@ -50,26 +50,26 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 - **正文**：assistant 文本走极简 markdown（围栏代码块 / 行内 code / 粗体 / 标题 / 列表 / 段落）。
 - 刷新页面会按当前会话重放历史（包括每一步工具调用）；切换会话互不串上下文。
 
-## 文件
+## 定义（单一命名空间）
 
-- `server.ts` — `node:http`，**只负责监听和分发**。
-  `export async function start(port = 3456)` 返回 `{ server, url }`，另有 `stop()` / `isRunning()` / `url()`。
-  它不 import routes，而是用 loader 的**稳定命名空间句柄**持有 `/app/routes.ts`，
-  所以 `reload('/app/routes.ts')` 之后下一条请求就用新导出——**server 不重启、端口不掉**。
-- `routes.ts` — 路由表 + 请求处理，导出 `handle(req, res)`（见下方接口表）。
-- `agent/images.ts` — 上传图片的落盘/读取 + `expandForApi()`（紧凑 `image_ref` → `image_url` 数据块）。
-- `page.ts` — 页面本身，导出 `STYLE` / `SCRIPT` / `page()`。单文件内联 HTML/CSS/JS，
-  亮色主题；`SCRIPT` 里是会话列表、NDJSON 流式渲染、工具卡与工具条。
-- `chats.ts` — 多会话仓库，存 `state.chats = { order, items, active }`；首次启动会把旧的
-  单会话 `state.chat.turns` 迁移成一个会话。每个会话给模型看的上下文单独存在
-  `state.conv[<chatId>].messages`，`/api/chat` 用哪条会话就把 `state.messages` 换成它。
-- `agent.ts` — 早期独立的对话循环（`ask(input, { onEvent })`，历史存 `state.chat`）。
-  现在的 `/api/chat` 走 `/agent/main.ts`；这个文件保留给直接调用与对照。
-- `boot.ts` — 薄封装：`ensure()` 返回 `{ server, url, port, restarted }`，另有 `stop()` / `isRunning()`。
+聊天界面、对话循环、工具全部是 `workspace/defs.json` 里的名字 -> 表达式定义，
+没有单独的文件模块：
 
-真正的对话循环和工具在 `/agent/`：`main.ts`（`ask` + 事件流）、`prompt.ts`（系统提示）、
-`tools.ts`（`tools` / `invoke`，即 run / web_search / web_fetch —— 文件读写走 run 里的 fs）。
-改了 `/agent/*.ts` 记得 `reload`，下一条用户消息起用新实现。
+- `start(port = 3456)` / `stop()` / `isRunning()` / `url()` — `node:http` 监听与分发；
+  每条请求通过 `call('handle', req, res)` 找最新一代的 `handle`，server 不重启、端口不掉。
+- `handle(req, res)` — 路由表 + 请求处理（见下方接口表）。
+- `page(base)` / `STYLE` / `SCRIPT` — 页面本身（内联 HTML/CSS/JS）；`SCRIPT` 里是会话列表、
+  NDJSON 流式渲染、工具卡与工具条。
+- `MAX_IMAGE_BYTES` / `sniffImageMime` / `saveImage` / `readImage` / `expandForApi` … — 上传图片落盘/读取与
+  紧凑 `image_ref` → `image_url` 数据块。
+- `chats` 相关：`store` / `list` / `get` / `create` / `remove` / `touch` / `historyOf` 等 —
+  多会话仓库，存 `state.chats = { order, items, active }`；每个会话给模型看的上下文单独存在
+  `state.conv[<chatId>].messages`。
+- `persist` 相关：`load` / `saveNow` / `markDirty` / `stats` — 读写 `workspace/app/chats.json`。
+- `ask` / `getSystemPrompt` / `tools` / `invoke` / `main` — 对话循环、系统提示、工具定义与执行、启动函数。
+
+修改定义用 `define` 工具（`{ defs: { 名字: 表达式 } }`）或 `live.apply(...)`；一批修改原子生效，
+宿主会自动保存 `workspace/defs.json`。不需要写文件再 reload。
 
 ## Base path
 
@@ -194,23 +194,19 @@ curl -s -X POST localhost:3456/api/chat  -H 'content-type: application/json' \
 ## 启动 / 热更新
 
 ```js
-const { server, url } = await (await load('/app/server.ts')).start(3456);
-await reload('/app/routes.ts');   // 换路由，不用重启
-await reload('/app/page.ts');     // 换页面，刷新浏览器即可
+// 命名空间里的 main() 启动 server
+await call('main');
+
+// 合并修改并应用（原子重建整个命名空间；失败整批回滚）
+await live.apply({ page: '() => "<html>new page</html>"' });
 ```
 
-当前实例：`http://127.0.0.1:3456`。
+server 分发走 `call('handle', ...)`，所以重定义 `handle` / `page` / `ask` 等后，
+下一条请求或下一条用户消息立即生效，server 不重启、端口不掉。
 
 ## 注意
 
-- 相对导入要带扩展名，且用 `./routes.ts` / `../agent/tools.ts`，不要写 `/app/x.ts`
-  （裸 `/` 会被当成宿主绝对路径，ENOENT）。
-- `reload(x)` 只重建 x 及其**依赖者**，不会向下重建 x 导入的模块。
+- 所有名字共享同一个命名空间，新增定义前先用 `list_defs` 查重；`state` / `host` / `live` / `call` 是保留名。
+- 定义（变量）每次 apply 都会重新求值；跨 apply 保留的状态放 `state`。
 - 嵌在模板字符串里的页面脚本，`\n` 必须写成 `\\n`（NDJSON 按行切分依赖它）。
 - 不要在 `run()` 里通过 HTTP 调用 `/api/chat` 或 `/api/reset`（会重入 / 清空当前上下文）。
-
-## 同工作区的其他应用
-
-`/apps/markdown-notes` 是一个自带页面的 markdown 笔记应用（`index.ts` 的 `ensure(3457)`
-在本运行时里起独立端口，`routes.ts` 提供 `GET /api/notes`、`POST /api/notes`、
-`GET|DELETE /api/notes/<id>`），可以当作「在这里再长出一个应用」的参考。

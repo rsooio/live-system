@@ -1,20 +1,15 @@
-import { access, cp } from 'node:fs/promises';
+import { access, cp, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Workspace } from './fs.ts';
-import { ModuleLoader } from './loader.ts';
+import { LiveNamespace } from './live.ts';
 
 const ENDPOINT = 'https://api.deepseek.com/chat/completions';
 
 const workspace = new Workspace(fileURLToPath(new URL('../workspace/', import.meta.url)));
-const seedDir = fileURLToPath(new URL('../seed/agent/', import.meta.url));
-
-// agent 自身源码也是工作区文件；首次运行从 seed 拷一份
-const agentDir = path.join(workspace.root, 'agent');
-if (!(await access(agentDir).then(() => true, () => false))) {
-  await cp(seedDir, agentDir, { recursive: true });
-}
+const defsPath = path.join(workspace.root, 'defs.json');
+const seedDefs = fileURLToPath(new URL('../seed/defs.json', import.meta.url));
 
 const apiKey = process.env.DEEPSEEK_API_KEY;
 if (!apiKey) {
@@ -24,7 +19,6 @@ if (!apiKey) {
 const model = process.env.DEEPSEEK_MODEL ?? 'deepseek-chat';
 
 const state: Record<string, any> = {};
-const loader = new ModuleLoader((url) => workspace.readUrl(url));
 
 const llm = {
   async complete(messages: unknown[], tools?: unknown[]) {
@@ -44,50 +38,64 @@ const llm = {
   },
 };
 
-// 模块与内核共享同一个 realm
-Object.assign(globalThis, { state, loader, host: { workspace, loader, llm } });
+const host = { workspace, llm };
 
-const agentUrl = workspace.url('/agent/main.ts');
-let agent: Record<string, any>;
+// 模块与内核共享同一个 realm
+Object.assign(globalThis, { state, host });
+
+// 首次运行：从 seed 拷一份初始定义快照
+if (!(await access(defsPath).then(() => true, () => false))) {
+  await cp(seedDefs, defsPath);
+}
+
+const live = new LiveNamespace(
+  { state, host },
+  {
+    // 每次 define/apply 成功后自动保存快照（不需要手动写文件再 reload）
+    async onApply(snapshot) {
+      const tmp = defsPath + '.tmp';
+      await writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf8');
+      await rename(tmp, defsPath);
+    },
+  },
+);
+(globalThis as any).live = live;
+
 try {
-  agent = await loader.import(agentUrl);
+  const snapshot = JSON.parse(await readFile(defsPath, 'utf8')) as Record<string, string>;
+  await live.apply(snapshot);
 } catch (error) {
-  console.error(`加载 /agent/main.ts 失败: ${(error as Error).message}`);
-  console.error('可运行 npm run reset:agent 恢复初始 agent 代码');
+  console.error(`加载 defs.json 失败: ${(error as Error).message}`);
+  console.error('可运行 npm run reset:agent 恢复初始定义');
   process.exit(1);
 }
 
 const oneShot = process.argv.slice(2).join(' ').trim();
 
-// 交互应用已构建时自动拉起（存在才启动，失败不阻塞）
-if (await access(path.join(workspace.root, 'app/boot.ts')).then(() => true, () => false)) {
-  try {
-    const boot = await loader.import(workspace.url('/app/boot.ts'));
-    const app = await boot.ensure(3456);
-    state.chatApp = { server: app.server, url: app.url };
-    console.log(`chat app: ${app.url}`);
-  } catch (error) {
-    console.error(`启动 /app 失败: ${(error as Error).message}`);
-  }
+// 启动函数：main()
+try {
+  await live.start();
+} catch (error) {
+  console.error(`启动 main() 失败: ${(error as Error).message}`);
 }
 
 if (oneShot) {
   try {
-    await agent.ask(oneShot);
+    await live.call('ask', oneShot);
   } catch (error) {
     console.error('\nError:', (error as Error).message);
     process.exit(1);
   }
 } else {
-  console.log(`live-model playground  model=${model}  workspace=${workspace.root}`);
-  console.log('宿主只负责 llm/文件系统/加载器；agent 源码在 /agent/ 下，agent 可自行改写并 reload。Ctrl+D 退出。\n');
+  console.log(`live namespace playground  model=${model}  workspace=${workspace.root}`);
+  console.log('宿主只负责 llm/文件系统/定义快照；所有代码在单一命名空间的定义里。Ctrl+D 退出。\n');
   const reader = createLineReader();
   for (;;) {
     const line = await reader.next();
     if (line === null) break;
     if (!line.trim()) continue;
     try {
-      await agent.ask(line.trim());
+      await live.call('ask', line.trim());
     } catch (error) {
       console.error('\nError:', (error as Error).message);
     }

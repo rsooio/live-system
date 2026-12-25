@@ -4,11 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "play": "node --experimental-vm-modules --disable-warning=ExperimentalWarning src/main.ts",
-    "test": "node --experimental-vm-modules --disable-warning=ExperimentalWarning src/smoke.ts",
-    "reset:agent": "rm -rf workspace/agent && cp -r seed/agent workspace/agent"
+    "play": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "test": "node --disable-warning=ExperimentalWarning src/live-smoke.ts && node --disable-warning=ExperimentalWarning src/system-smoke.ts",
+    "test:live": "node --disable-warning=ExperimentalWarning src/live-smoke.ts",
+    "reset:agent": "cp seed/defs.json workspace/defs.json",
+    "reset:defs": "cp seed/defs.json workspace/defs.json"
   },
   "dependencies": {
-    "@jspm/generator": "^2.19.1"
+    "fzf": "^0.5.2"
   }
 }
