@@ -19,7 +19,9 @@
   "main": "electron/main.cjs",
   "dependencies": {
     "@hono/node-server": "^2.2.0",
+    "@iconify-json/lucide": "^1.2.169",
     "@unocss/core": "^66.15.0",
+    "@unocss/preset-icons": "^66.15.0",
     "@unocss/preset-wind3": "^66.15.0",
     "hono": "^5.0.6",
     "typescript": "^5.9.3"

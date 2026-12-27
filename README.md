@@ -86,6 +86,7 @@ workspace/runtime.db（SQLite）
 - `hono`：统一 Web app 与 SSR JSX
 - `@hono/node-server`：Node HTTP 适配（`overrideGlobalObjects: false`，不污染宿主全局）
 - `@unocss/core` + `@unocss/preset-wind3`：wind 原子类 CSS
+- `@unocss/preset-icons` + `@iconify-json/lucide`：Lucide 图标库（首页选项图标，`i-lucide-*`）
 - `hono/jsx/dom`：客户端 JSX DOM 渲染与 hooks；浏览器直接加载 `/__live/vendor/hono/...` 下的原始 ESM 模块
 
 任意第三方包仍可通过 `await import("npm:包名@版本")` 导入，自动安装到 `<dataDir>/npm/` 缓存。
@@ -96,18 +97,19 @@ workspace/runtime.db（SQLite）
 
 | 路径 | 作用 |
 |---|---|
-| `/` | 运行时提供的聊天界面（`ChatApp`，hono/jsx/dom 客户端状态 + UnoCSS） |
-| `/apps` | 已注册应用列表 |
+| `/` | 运行时提供的浅色 ChatGPT 风格聊天首页（`ChatApp`，hono/jsx/dom 客户端状态 + UnoCSS） |
 | `/apps/<name>/` | 应用页面（自动带 UnoCSS 与客户端组件脚本） |
 | `/apps/<name>/api/...` 等 | 应用自己的 Hono 路由（由 `routes(app)` 注册） |
 | `/__live/uno.css` | 从当前运行时源码自动生成的 UnoCSS wind CSS（按源码缓存） |
 | `/__live/client/chat.js` | 从 `ChatApp` 定义实时编译的客户端 JS |
 | `/__live/client/<name>.js` | 从应用 `component` 定义实时编译的客户端 JS |
 | `/__live/vendor/hono/*` | Hono JSX DOM 浏览器运行时 ESM 文件 |
-| `/__live/api/history` | 聊天历史 |
+| `/__live/api/history` | 当前进程内的聊天记录（默认无记忆，重启清空） |
 | `/__live/api/chat` | POST 聊天，NDJSON 流式返回 agent 事件与结果 |
 
 - 页面 HTML 是客户端渲染壳：`<div id="app"></div>` + 模块脚本 + `/__live/uno.css`。
+- 首页默认浅色模式：中间是 logo 和输入框（占位示例「例如：做一个番茄钟计时器」），下方是 4 个预设 prompt 选项；点击选项只把预设提示词填入输入框，由用户确认后发送。
+- 默认无记忆：对话消息保存在当前进程的内存会话里（`sessionMessages()` / `globalThis.__liveSession`），关闭或重启后清空；应用定义、`state` 和快照仍然持久化。
 - `boot()` 在每次启动/恢复后建立唯一的 `@hono/node-server` 服务；应用定义、路由和组件都从恢复后的全局定义实时解析，不需要重启。
 - 服务端渲染可直接使用 `renderPage(title, <Page />)` 生成带 UnoCSS 的完整 HTML。
 
@@ -147,7 +149,8 @@ var counterApp = defineApp({
 - 所有应用必须用 `defineApp({ name, title, component?, routes? })` 注册到同一个 Hono app；禁止创建 `node:http` 服务或监听其他端口。
 - `component` 必须是顶层具名定义且自包含：只能在内部定义辅助函数，不能引用其他运行时全局变量；可用名字只有 `jsx`、`Fragment`、hooks（`useState` / `useEffect` / `useRef` / `useMemo` / `useCallback` / `useReducer` / `useContext` / `useLayoutEffect` / `useId`）和浏览器 API。
 - 样式直接用 UnoCSS wind 原子类；服务端持久数据放 `state`，客户端通过 `/apps/<name>/api/...` 访问。
-- 用 `appUrl('name')` 生成完整 URL（如 `http://127.0.0.1:43123/apps/counter/`）；应用前缀的根路由 `/` 由运行时自动挂载页面壳。
+- 用 `appUrl('name')` 生成完整 URL（如 `http://127.0.0.1:43123/apps/counter/`）；应用前缀的根路由 `/` 由运行时自动挂载页面壳。应用内可在顶栏放一个返回 Agent 对话的链接（`href="/"`）。
+- 实现新功能时可以扩展或重定义运行时已有定义（如 `ChatApp`、`ask`、`tools`、`historyList`）；修改 `ChatApp` 时仍需保持顶层具名定义、组件体自包含。
 - 应用定义或组件被重定义后立即生效（路由和客户端脚本按请求解析当前全局函数）；`removeDefs([...])` 与 `rollbackApp()` 会同步重建应用注册表。
 
 ## 工具与 agent
@@ -172,13 +175,20 @@ var counterApp = defineApp({
 
 `globalThis.__xxx` 双下划线字段是进程内临时句柄区域，不进入定义列表和 image。
 
+## 首页预设 Prompt
+
+首页 4 个选项的提示词都使用声明式写法，点击后填入输入框：
+
+1. **添加多对话功能**：请为当前对话界面添加多对话功能：打开时显示首页，可以随时开始新对话；点击“新对话”回到首页。每次对话都会自动保存，可以在历史对话之间切换并继续之前的话题。界面保持现在的浅色简洁风格。
+2. **丰富 Agent 能力**：请丰富 Agent 和对话框的能力：让 Agent 可以联网搜索最新信息，可以读取我上传的文件和图片，并支持语音输入；对话框里提供对应的上传和语音按钮，回答中能清楚展示搜索结果、文件和图片。保持界面简洁易懂。
+3. **做一个 TODO 应用**：请做一个实际可用的 TODO 应用：可以添加待办、勾选完成和删除待办，刷新页面后数据仍然保留。界面使用浅色简洁风格，并在应用顶栏放一个返回 Agent 对话的入口。
+4. **做一个扫雷游戏**：请做一个可以直接在浏览器里玩的扫雷游戏：包含棋盘、地雷、旗子、剩余雷数和重新开始按钮，第一次点击不会踩雷，胜利或失败都有清楚提示。界面简洁美观，并在顶栏放一个返回 Agent 对话的入口。
+
 ## 当前工作区与存档
 
-- 旧版打地鼠应用数据库已存档到 `archive/runtime-whack-a-mole-2026-12-27.db`
-- 当前 `workspace/runtime.db` 是从新 seed 开始真实对话使用的产物：
-  - 最初通过真实 agent 对话创建了计数器应用（`/apps/counter/`，含服务端持久化）和待办事项应用（`/apps/todos/`）
-  - 随后验证了删除应用（`removeDefs`）、组件热更新（改浅色主题 + 新增「+5」按钮）、重启恢复、Electron 中从聊天链接打开应用窗口并交互
-  - 最终只保留计数器应用（`/apps/counter/`），`state.counterValue` 等数据保留
+- 旧版打地鼠应用数据库：`archive/runtime-whack-a-mole-2026-12-27.db`
+- 上一轮真实使用的计数器应用数据库：`archive/runtime-counter-2026-12-27.db`
+- 当前 `workspace/runtime.db` 从新 seed 重新初始化：浅色 ChatGPT 风格首页、默认无记忆；首页截图验证过 logo、输入框、4 个预设 prompt 和 Lucide 图标，Electron 端到端测试通过
 
 ## 目录
 
@@ -191,7 +201,7 @@ var counterApp = defineApp({
 | `scripts/build-runtime.mjs` | 把 `src/*.ts` 编译为 `dist/*.mjs` |
 | `test/smoke.ts` | kernel 冒烟测试：全局定义、TSX 转换与快照保留、回滚、自动保存、跨进程恢复 |
 | `test/bridge.ts` | IPC bridge 测试：mock LLM、工具事件、持久化、重启恢复 |
-| `test/web.ts` | Web 运行时测试：聊天 UI、统一 Hono app、客户端 JSX 编译、UnoCSS、应用路由、重启恢复 |
+| `test/web.ts` | Web 运行时测试：聊天 UI、预设 prompts、统一 Hono app、客户端 JSX 编译、UnoCSS、应用路由、重启恢复与默认无记忆 |
 | `test/electron-smoke.mjs` / `electron-hook.cjs` | Electron 端到端测试 |
-| `archive/runtime-whack-a-mole-2026-12-27.db` | 旧版应用存档 |
+| `archive/` | 旧版应用数据库存档 |
 | `workspace/runtime.db` | 当前真实使用产生的 SQLite 数据（已忽略） |

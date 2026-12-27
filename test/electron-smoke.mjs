@@ -113,8 +113,8 @@ try {
   const stateRow = db.prepare('SELECT data FROM runtime_state WHERE id = 1').get();
   const state = decodeValue(String(stateRow.data));
   assert.equal(state.electron, 42);
+  assert.equal(state.messages, undefined, '默认不把对话记忆写入 state');
   db.close();
-  assert.ok(Array.isArray(state.messages) && state.messages.length >= 4);
 
   const p2 = await runElectron('2');
   assert.equal(llmCalls, 2, 'phase2 should not call LLM');

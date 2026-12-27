@@ -9,6 +9,8 @@ var liveJsxServer = await import('hono/jsx');
 var liveJsxRenderer = await import('hono/jsx/dom/server');
 var liveUnoCore = await import('@unocss/core');
 var liveUnoWind = await import('@unocss/preset-wind3');
+var liveUnoIcons = await import('@unocss/preset-icons');
+var lucideIcons = (await import('@iconify-json/lucide/icons.json', { with: { type: 'json' } })).default;
 var liveFs = await import('node:fs');
 var livePath = await import('node:path');
 
@@ -27,8 +29,19 @@ var useId = liveJsxServer.useId;
 var Hono = liveHono.Hono;
 var renderToString = liveJsxRenderer.renderToString;
 
+var LIVE_BASE_CSS =
+  '*,::before,::after{box-sizing:border-box}' +
+  'html,body,#app{margin:0;padding:0}' +
+  'body{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}' +
+  'button,input,textarea{font:inherit;color:inherit;background:transparent;border:0;padding:0;margin:0}' +
+  'button{cursor:pointer}button:disabled{cursor:default}';
+
 var unoGenerator = await liveUnoCore.createGenerator({
-  presets: [liveUnoWind.presetWind3()],
+  presets: [
+    liveUnoWind.presetWind3(),
+    liveUnoIcons.presetIcons({ collections: { lucide: lucideIcons } }),
+  ],
+  preflights: [{ getCSS: () => LIVE_BASE_CSS }],
 });
 
 var LIVE_PORT_DEFAULT = 43123;
@@ -253,7 +266,7 @@ function htmlDocument(title, bodyHtml, bodyClass) {
     escapeHtmlText(title) +
     '</title><link rel="stylesheet" href="/__live/uno.css"/></head>' +
     '<body class="' +
-    escapeHtmlText(bodyClass || 'bg-slate-950 text-slate-100') +
+    escapeHtmlText(bodyClass || 'bg-neutral-50 text-slate-900') +
     '">' +
     bodyHtml +
     '</body></html>'
@@ -266,7 +279,7 @@ function renderPage(title, body, options) {
   return htmlDocument(
     title || 'live app',
     '<div id="app" class="' + escapeHtmlText(opts.appClass || '') + '">' + content + '</div>',
-    opts.bodyClass || 'min-h-screen bg-slate-950 text-slate-100 antialiased',
+    opts.bodyClass || 'min-h-screen bg-neutral-50 text-slate-900 antialiased',
   );
 }
 
@@ -274,7 +287,7 @@ function chatPageHtml() {
   return htmlDocument(
     'live runtime',
     '<div id="app"></div><script type="module" src="/__live/client/chat.js"></script>',
-    'h-screen overflow-hidden bg-slate-950 text-slate-100 antialiased',
+    'bg-neutral-50 text-slate-900 antialiased',
   );
 }
 
@@ -317,40 +330,8 @@ function appPageHtml(def) {
     '<div id="app" class="min-h-screen"></div><script type="module" src="/__live/client/' +
       name +
       '.js"></script>',
-    'min-h-screen bg-slate-950 text-slate-100 antialiased',
+    'min-h-screen bg-neutral-50 text-slate-900 antialiased',
   );
-}
-
-function AppsPage() {
-  const apps = [...liveAppMap().values()];
-  return (
-    <div class="mx-auto max-w-3xl p-8">
-      <h1 class="mb-4 text-2xl font-semibold">应用</h1>
-      {apps.length === 0 ? (
-        <p class="text-slate-400">还没有注册应用。在对话里让 agent 创建。</p>
-      ) : (
-        <ul class="space-y-2">
-          {apps.map((app) => (
-            <li>
-              <a class="text-sky-400 hover:underline" href={'/apps/' + encodeURIComponent(app.name) + '/'}>
-                {app.title || app.name}
-              </a>
-              <span class="ml-2 font-mono text-xs text-slate-500">/apps/{app.name}/</span>
-            </li>
-          ))}
-        </ul>
-      )}
-      <p class="mt-6">
-        <a class="text-slate-400 hover:text-slate-100" href="/">
-          返回对话
-        </a>
-      </p>
-    </div>
-  );
-}
-
-function appsPageHtml() {
-  return renderPage('应用', <AppsPage />);
 }
 
 function ChatApp() {
@@ -359,13 +340,36 @@ function ChatApp() {
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
-  function prettyArgs(args) {
-    try {
-      return JSON.stringify(JSON.parse(args || '{}'), null, 2);
-    } catch {
-      return String(args || '');
-    }
-  }
+  const starters = [
+    {
+      icon: 'i-lucide-messages-square',
+      title: '添加多对话功能',
+      hint: '保存并切换多个对话',
+      prompt:
+        '请为当前对话界面添加多对话功能：打开时显示首页，可以随时开始新对话；点击“新对话”回到首页。每次对话都会自动保存，可以在历史对话之间切换并继续之前的话题。界面保持现在的浅色简洁风格。',
+    },
+    {
+      icon: 'i-lucide-sparkles',
+      title: '丰富 Agent 能力',
+      hint: '联网搜索、文件和图片、语音输入',
+      prompt:
+        '请丰富 Agent 和对话框的能力：让 Agent 可以联网搜索最新信息，可以读取我上传的文件和图片，并支持语音输入；对话框里提供对应的上传和语音按钮，回答中能清楚展示搜索结果、文件和图片。保持界面简洁易懂。',
+    },
+    {
+      icon: 'i-lucide-list-todo',
+      title: '做一个 TODO 应用',
+      hint: '可实际使用的待办清单',
+      prompt:
+        '请做一个实际可用的 TODO 应用：可以添加待办、勾选完成和删除待办，刷新页面后数据仍然保留。界面使用浅色简洁风格，并在应用顶栏放一个返回 Agent 对话的入口。',
+    },
+    {
+      icon: 'i-lucide-bomb',
+      title: '做一个扫雷游戏',
+      hint: '经典扫雷，可直接游玩',
+      prompt:
+        '请做一个可以直接在浏览器里玩的扫雷游戏：包含棋盘、地雷、旗子、剩余雷数和重新开始按钮，第一次点击不会踩雷，胜利或失败都有清楚提示。界面简洁美观，并在顶栏放一个返回 Agent 对话的入口。',
+    },
+  ];
 
   function rich(text) {
     const tokenRe = /(\*\*[^\n]+?\*\*|`[^`\n]+`|https?:\/\/[^\s<>"'`]+)/;
@@ -382,13 +386,13 @@ function ChatApp() {
       const raw = m[0];
       if (raw.startsWith('**') && raw.endsWith('**') && raw.length > 4) {
         out.push(
-          <strong key={key++} class="font-semibold text-slate-50">
+          <strong key={key++} class="font-semibold text-slate-900">
             {raw.slice(2, -2)}
           </strong>,
         );
       } else if (raw.startsWith('`') && raw.endsWith('`')) {
         out.push(
-          <code key={key++} class="rounded bg-slate-800 px-1 py-0.5 font-mono text-xs text-sky-300">
+          <code key={key++} class="rounded bg-slate-100 px-1 py-0.5 font-mono text-[13px] text-slate-700">
             {raw.slice(1, -1)}
           </code>,
         );
@@ -397,7 +401,7 @@ function ChatApp() {
         const trailing = raw.slice(linkUrl.length);
         if (linkUrl) {
           out.push(
-            <a key={key++} class="break-all text-sky-400 underline" href={linkUrl} target="_blank" rel="noreferrer">
+            <a key={key++} class="break-all text-blue-600 underline" href={linkUrl} target="_blank" rel="noreferrer">
               {linkUrl}
             </a>,
           );
@@ -438,6 +442,13 @@ function ChatApp() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [items, busy]);
 
+  useEffect(() => {
+    const el = document.getElementById('input');
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(200, Math.max(24, el.scrollHeight)) + 'px';
+  }, [input, items.length]);
+
   async function sendMessage() {
     const text = input.trim();
     if (!text || busy || !loaded) return;
@@ -455,45 +466,13 @@ function ChatApp() {
       if (msg.type === 'event' && msg.event) {
         const ev = msg.event;
         if (ev.type === 'assistant') {
+          const textValue = String(ev.text == null ? '' : ev.text);
+          if (!textValue) return;
           assistantSeen = true;
-          turnItems.push({ kind: 'assistant', text: String(ev.text == null ? '' : ev.text) });
-          publish();
-        } else if (ev.type === 'tool_call') {
-          turnItems.push({
-            kind: 'tool',
-            name: String(ev.name || ''),
-            args: String(ev.args || ''),
-            state: 'running',
-            result: '',
-          });
-          publish();
-        } else if (ev.type === 'tool_result') {
-          let idx = -1;
-          for (let i = 0; i < turnItems.length; i++) {
-            if (turnItems[i].kind === 'tool' && turnItems[i].state === 'running' && turnItems[i].name === ev.name) {
-              idx = i;
-              break;
-            }
-          }
-          if (idx < 0) {
-            for (let i = 0; i < turnItems.length; i++) {
-              if (turnItems[i].kind === 'tool' && turnItems[i].state === 'running') {
-                idx = i;
-                break;
-              }
-            }
-          }
-          if (idx >= 0) {
-            turnItems[idx].state = 'done';
-            turnItems[idx].result = String(ev.text == null ? '' : ev.text);
+          if (turnItems.length && turnItems[turnItems.length - 1].kind === 'assistant') {
+            turnItems[turnItems.length - 1].text += '\n\n' + textValue;
           } else {
-            turnItems.push({
-              kind: 'tool',
-              name: String(ev.name || ''),
-              args: '',
-              state: 'done',
-              result: String(ev.text == null ? '' : ev.text),
-            });
+            turnItems.push({ kind: 'assistant', text: textValue });
           }
           publish();
         } else if (ev.type === 'error') {
@@ -551,127 +530,133 @@ function ChatApp() {
     }
   }
 
+  function pickStarter(prompt) {
+    setInput(prompt);
+    setTimeout(() => {
+      const el = document.getElementById('input');
+      if (!el) return;
+      el.focus();
+      try {
+        el.setSelectionRange(el.value.length, el.value.length);
+      } catch {
+        /* ignore */
+      }
+    }, 0);
+  }
+
   const sendDisabled = busy || !loaded || !input.trim();
 
-  return (
-    <div class="flex h-screen flex-col bg-slate-950 text-slate-100">
-      <header class="flex h-14 shrink-0 items-center gap-3 border-b border-slate-800 bg-slate-900/80 px-5">
-        <div class="grid h-8 w-8 place-items-center rounded-lg bg-gradient-to-br from-sky-400 to-blue-600 text-lg font-bold text-white">
-          λ
-        </div>
-        <div>
-          <div class="text-sm font-semibold">live runtime</div>
-          <div class="flex items-center gap-1.5 text-xs text-slate-400">
-            <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
-            <span id="status-text">{loaded ? '已连接 · 自动持久化' : '加载中…'}</span>
+  const composer = (
+    <div class="flex items-end gap-2 rounded-3xl border border-slate-200 bg-white px-4 py-3 shadow-[0_4px_20px_rgba(15,23,42,0.06)] focus-within:border-slate-300">
+      <textarea
+        id="input"
+        rows={1}
+        value={input}
+        disabled={busy || !loaded}
+        placeholder="例如：做一个番茄钟计时器"
+        spellcheck={false}
+        class="max-h-48 min-h-6 flex-1 resize-none border-0 bg-transparent p-0 text-[15px] leading-6 text-slate-900 outline-none placeholder:text-slate-400 disabled:opacity-50"
+        onInput={(event) => setInput(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            sendMessage();
+          }
+        }}
+      ></textarea>
+      <button
+        id="send"
+        type="button"
+        disabled={sendDisabled}
+        class="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-slate-900 text-lg leading-none text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-20"
+        onClick={() => sendMessage()}
+      >
+        ↑
+      </button>
+    </div>
+  );
+
+  if (items.length === 0) {
+    return (
+      <div class="flex min-h-screen flex-col items-center justify-center bg-neutral-50 px-4 py-10 text-slate-900">
+        <div class="w-full max-w-2xl">
+          <div class="mb-8 flex justify-center">
+            <div class="grid h-12 w-12 place-items-center rounded-2xl bg-slate-900 text-2xl font-bold text-white">λ</div>
+          </div>
+          {composer}
+          <div class="mt-8 flex flex-col gap-1">
+            {starters.map((item, index) => (
+              <button
+                key={index}
+                type="button"
+                class="flex items-center gap-3 rounded-xl border-0 bg-transparent px-3 py-3 text-left transition hover:bg-slate-100"
+                onClick={() => pickStarter(item.prompt)}
+              >
+                <span class={'h-4 w-4 shrink-0 text-slate-400 ' + item.icon}></span>
+                <span class="min-w-0">
+                  <span class="block text-sm font-medium text-slate-800">{item.title}</span>
+                  <span class="block text-xs text-slate-400">{item.hint}</span>
+                </span>
+              </button>
+            ))}
           </div>
         </div>
-        <a class="ml-auto text-xs text-slate-400 hover:text-slate-100" href="/apps" target="_blank">
-          应用
-        </a>
-      </header>
-      <main id="chat" class="flex-1 overflow-y-auto px-5 py-6">
-        <div class="mx-auto flex max-w-3xl flex-col gap-3">
-          {items.length === 0 ? (
-            <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-center text-sm text-slate-400">
-              输入任何需求。agent 直接在当前运行时里定义、测试并保存能力。
-            </div>
-          ) : (
-            items.map((item, index) => {
-              if (item.kind === 'user') {
-                return (
-                  <div
-                    key={index}
-                    class="msg user ml-auto max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-sky-900/60 px-4 py-2.5 text-sm"
-                  >
-                    {rich(item.text)}
-                  </div>
-                );
-              }
-              if (item.kind === 'assistant') {
-                return (
-                  <div
-                    key={index}
-                    class="msg assistant max-w-full whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-slate-800 bg-slate-900 px-4 py-2.5 text-sm leading-relaxed"
-                  >
-                    {rich(item.text)}
-                  </div>
-                );
-              }
-              if (item.kind === 'error') {
-                return (
-                  <div
-                    key={index}
-                    class="msg error max-w-full whitespace-pre-wrap rounded-2xl border border-rose-800 bg-rose-950/60 px-4 py-2.5 text-sm text-rose-200"
-                  >
-                    {rich(item.text)}
-                  </div>
-                );
-              }
+      </div>
+    );
+  }
+
+  return (
+    <div class="flex h-screen flex-col bg-neutral-50 text-slate-900">
+      <main id="chat" class="flex-1 overflow-y-auto px-4 py-8">
+        <div class="mx-auto flex max-w-2xl flex-col gap-5">
+          {items.map((item, index) => {
+            if (item.kind === 'user') {
               return (
-                <details
+                <div
                   key={index}
-                  class={'tool ' + item.state + ' rounded-xl border border-slate-800 bg-slate-900/70 text-xs'}
+                  class="msg user ml-auto max-w-[85%] whitespace-pre-wrap rounded-3xl bg-slate-100 px-4 py-2.5 text-[15px] leading-6 text-slate-900"
                 >
-                  <summary class="flex cursor-pointer items-center gap-2 px-3 py-2 text-slate-400">
-                    <span class="text-[10px]">▶</span>
-                    <span class="tname font-mono text-slate-300">{item.name}</span>
-                    <span class="tstate">{item.state === 'running' ? '运行中…' : '完成'}</span>
-                  </summary>
-                  <div class="border-t border-slate-800 px-3 py-2">
-                    <div class="tool-label mb-1 text-[10px] uppercase tracking-wide text-slate-500">arguments</div>
-                    <pre class="tool-pre mb-2 overflow-x-auto rounded bg-slate-950/70 p-2 font-mono text-[11px] text-slate-300">
-                      {prettyArgs(item.args)}
-                    </pre>
-                    <div class="tool-label mb-1 text-[10px] uppercase tracking-wide text-slate-500">result</div>
-                    <pre class="tool-pre overflow-x-auto rounded bg-slate-950/70 p-2 font-mono text-[11px] text-slate-300">
-                      {item.result}
-                    </pre>
-                  </div>
-                </details>
+                  {rich(item.text)}
+                </div>
               );
-            })
-          )}
+            }
+            if (item.kind === 'error') {
+              return (
+                <div
+                  key={index}
+                  class="msg error max-w-full whitespace-pre-wrap rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700"
+                >
+                  {rich(item.text)}
+                </div>
+              );
+            }
+            return (
+              <div
+                key={index}
+                class="msg assistant max-w-full whitespace-pre-wrap px-1 text-[15px] leading-7 text-slate-800"
+              >
+                {rich(item.text)}
+              </div>
+            );
+          })}
+          {busy ? <div class="px-1 text-sm text-slate-400">…</div> : null}
         </div>
       </main>
-      <footer class="shrink-0 border-t border-slate-800 bg-slate-900/70 px-5 py-3">
-        <div class="mx-auto flex max-w-3xl items-end gap-2">
-          <textarea
-            id="input"
-            rows={1}
-            value={input}
-            disabled={busy || !loaded}
-            placeholder="要求任何功能…（Enter 发送，Shift+Enter 换行）"
-            spellcheck={false}
-            class="max-h-48 min-h-10 flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-600 focus:border-sky-500 disabled:opacity-50"
-            onInput={(event) => setInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-                event.preventDefault();
-                sendMessage();
-              }
-            }}
-          ></textarea>
-          <button
-            id="send"
-            type="button"
-            disabled={sendDisabled}
-            class="rounded-xl bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-40"
-            onClick={() => sendMessage()}
-          >
-            发送
-          </button>
-        </div>
-        <div class="mx-auto mt-1.5 max-w-3xl text-[11px] text-slate-500">
-          核心工具：eval / search / read · 代码与 state 由运行时自动持久化
-        </div>
+      <footer class="shrink-0 bg-neutral-50 px-4 pb-6 pt-2">
+        <div class="mx-auto max-w-2xl">{composer}</div>
       </footer>
     </div>
   );
 }
 
+function sessionMessages() {
+  const session = (globalThis.__liveSession ||= { messages: [] });
+  if (!Array.isArray(session.messages)) session.messages = [];
+  return session.messages;
+}
+
 function historyList() {
-  const list = Array.isArray(state.messages) ? state.messages : [];
+  const list = sessionMessages();
   const out = [];
   for (const m of list) {
     if (!m) continue;
@@ -782,7 +767,6 @@ async function dispatchApp(c, name) {
 function buildWebApp() {
   const app = new Hono();
   app.get('/', (c) => c.html(chatPageHtml()));
-  app.get('/apps', (c) => c.html(appsPageHtml()));
   app.get('/__live/uno.css', async (c) =>
     c.body(await unoCssText(), 200, {
       'content-type': 'text/css; charset=utf-8',
@@ -869,15 +853,15 @@ function getSystemPrompt() {
 
 运行时约定：
 - 所有持久定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。每个定义会保留原始 TypeScript/TSX 源码（类型注解、注释、JSX），系统以完整源码快照保存应用。测试/验证代码里的临时变量尽量写在 async IIFE 或块作用域内，避免顶层 var 污染持久定义；也可以调用 removeDefs(["名字"]) 清理临时定义。
-- eval 原生支持顶层 await 和 JSX/TSX。JSX 自动转换为对运行时全局工厂 jsx / Fragment 的调用；客户端组件可直接使用 hooks：useState、useEffect、useRef、useMemo、useCallback、useReducer、useContext。可以用 await 表达式或 await import("node:...")/import("npm:包名@版本")；Hono、@hono/node-server、UnoCSS 已在运行时可用，直接 import("hono") 等即可。没有顶层 return；最后一个表达式的值作为结果返回，Promise 会自动 await。需要 Node 内置模块也可同步用 process.getBuiltinModule("node:...")。
+- eval 原生支持顶层 await 和 JSX/TSX。JSX 自动转换为对运行时全局工厂 jsx / Fragment 的调用；客户端组件可直接使用 hooks：useState、useEffect、useRef、useMemo、useCallback、useReducer、useContext、useLayoutEffect、useId。可以用 await 表达式或 await import("node:...")/import("npm:包名@版本")；Hono、@hono/node-server、UnoCSS 已在运行时可用，直接 import("hono") 等即可。没有顶层 return；最后一个表达式的值作为结果返回，Promise 会自动 await。需要 Node 内置模块也可同步用 process.getBuiltinModule("node:...")。
 - 持久定义使用顶层 var / function；顶层 let/const 可在当前会话使用和重声明，但不进入 globalThis，也不会写入 image。不要写 import/export 声明。
 - 不要把模块对象、native/bound 函数、闭包隐藏状态作为全局定义；可持久数据放 state，函数保持对外部全局名/state 的引用。
-- 代码（全局函数源码和可序列化全局数据）与 state 由系统自动捕获并保存，重启后自动恢复；不要尝试手动保存文件。
+- 代码（全局函数源码）与 state 由系统自动捕获并保存，重启后自动恢复；不要尝试手动保存文件。默认没有对话记忆：对话消息只保存在当前进程内存里（sessionMessages() / globalThis.__liveSession），关闭或重启即丢失；如果用户要求保存对话或多对话功能，需要自行把对话保存到 state 或其他持久位置。
 - state 是运行时状态，独立于应用快照保存；current 工作源码每次 eval 自动更新（崩溃恢复用），历史快照在每轮用户对话结束时自动生成（仅当定义源码有变化时），也可在 eval 中调用 snapshot(note?) 主动保存检查点。可以用 appVersions() 查看快照列表，用 await rollbackApp(revision?) 回滚应用源码（缺省回滚到上一版）；回滚不会改动 state。
-- 不要覆盖保留名 state、__kernel、__kernel_stash、任何 Node/JS 标准全局，以及运行时核心定义（boot、buildWebApp、defineApp、ChatApp、AppsPage、live*、jsx、Fragment、hooks 等）。
+- 不要覆盖保留名 state、__kernel、__kernel_stash、任何 Node/JS 标准全局。实现新功能时可以扩展或重定义运行时已有定义（例如 ChatApp、ask、complete、tools、historyList 等）：修改前先用 search/read 了解现有实现，保持统一 Web 运行约定并用 eval 验证；修改 ChatApp 时仍需保持它是顶层具名定义、组件体自包含（辅助函数写在组件内部，使用 hooks / 浏览器 API / 新增的 HTTP 接口）。
 
 统一应用开发规范（必须遵守）：
-- 所有应用都注册到运行时唯一的 Hono app 上，统一由单个端口提供；禁止创建 node:http 服务、禁止监听其他端口、禁止自己写聊天页面或文件型前端。前端由运行时提供：http://127.0.0.1:43123/ 是聊天界面，/apps/<name>/ 是应用，UnoCSS wind 原子类由 /__live/uno.css 自动生成并注入页面。
+- 所有应用都注册到运行时唯一的 Hono app 上，统一由单个端口提供；禁止创建 node:http 服务、禁止监听其他端口、禁止自己写聊天页面或文件型前端。前端由运行时提供：http://127.0.0.1:43123/ 是聊天界面（ChatApp），/apps/<name>/ 是应用，UnoCSS wind 原子类由 /__live/uno.css 自动生成并注入页面。
 - 每个应用定义一个顶层 var，用 defineApp 注册：
   var myApp = defineApp({
     name: 'my-app',                 // 必填，字母/数字/连字符，决定路径 /apps/my-app/
@@ -888,10 +872,10 @@ function getSystemPrompt() {
     }
   });
 - component 必须是顶层具名定义，且组件体自包含：只能在内部定义辅助函数，不能引用其他运行时全局变量；可以用的外部名字只有 jsx、Fragment、hooks 和标准浏览器 API（fetch、document、window 等）。需要服务端数据时在组件内用 useEffect + fetch('/apps/<name>/api/...')；需要持久化数据时在 routes 的 API 里读写 state。
-- 样式直接写 UnoCSS wind 原子类，例如 class="flex items-center gap-2 rounded-xl bg-slate-900 p-4 text-slate-100 hover:bg-slate-800"；不要写 CSS 文件或大段自定义样式。
-- 回复用户时用 appUrl('my-app') 得到完整地址（形如 http://127.0.0.1:43123/apps/my-app/），方便直接点击打开。纯服务端渲染页面可用 c.html(renderPage('标题', <Page />))，其中 Page 是使用 JSX 的普通函数。
+- 样式直接写 UnoCSS wind 原子类，默认界面使用浅色简洁风格，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件或大段自定义样式。
+- 回复用户时用 appUrl('my-app') 得到完整地址（形如 http://127.0.0.1:43123/apps/my-app/），方便直接点击打开。应用内可以在顶栏放返回 Agent 对话的链接（href="/"）；纯服务端渲染页面可用 c.html(renderPage('标题', <Page />))，其中 Page 是使用 JSX 的普通函数。
 - 创建或修改后用 fetch(appUrl('my-app'))、fetch(appUrl('my-app') + 'api/...') 等验证页面和接口，再回复 URL。
-- 所有应用共享同一个端口和同一个 Hono app；不要为每个应用单独 listen 端口，也不要修改 boot / buildWebApp / defineApp / ChatApp 等运行时核心定义。
+- 所有应用共享同一个端口和同一个 Hono app；不要为每个应用单独 listen 端口。
 
 工具：
 - eval(code)：在全局作用域执行脚本，返回最后一个表达式的结果（Promise 自动 await）；这是修改定义和测试的主要方式。
@@ -953,8 +937,7 @@ async function ask(input, options) {
       /* 监听者错误不影响对话 */
     }
   };
-  if (!state.messages) state.messages = [];
-  const messages = state.messages;
+  const messages = sessionMessages();
   const system = { role: 'system', content: getSystemPrompt() };
   if (messages[0] && messages[0].role === 'system') messages[0] = system;
   else messages.unshift(system);

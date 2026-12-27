@@ -174,14 +174,13 @@ try {
   const state = decodeValue(String(stateRow.data)) as any;
   db.close();
   assert.equal(state.bridge, 42);
-  assert.ok(Array.isArray(state.messages) && state.messages.length >= 4);
+  assert.equal(state.messages, undefined, '默认不把对话记忆写入 state');
 
-  // 2. 重启恢复：历史、state、定义都还在
+  // 2. 重启恢复：定义和 state 还在，但默认无对话记忆
   const runtime2 = spawnRuntime();
   await runtime2.ready;
   const history2 = await runtime2.request({ type: 'history' });
-  assert.equal(history2.length, 2);
-  assert.equal(history2[1].content, 'bridge done: 42');
+  assert.equal(history2.length, 0, '关闭后对话记忆应丢失');
   assert.equal(globalThis.bridgeAnswer, undefined);
   const ping = await runtime2.request({ type: 'ping' });
   assert.equal(ping, 'pong');

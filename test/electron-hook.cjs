@@ -27,12 +27,40 @@ module.exports = async function hook({ app, win }) {
 
   try {
     await waitFor(
-      () => js('document.querySelector("#status-text")?.textContent?.includes("已连接") === true'),
+      () => js('document.querySelector("#input") !== null && document.querySelector("#input").disabled === false'),
       20_000,
       'runtime ready',
     );
 
     if (phase === '1') {
+      await waitFor(
+        () => js('document.body.innerText.includes("添加多对话功能") && document.body.innerText.includes("做一个扫雷游戏")'),
+        10_000,
+        'starter prompts',
+      );
+
+      const home = await js(`({
+        bg: getComputedStyle(document.body).backgroundColor,
+        starters: [...document.querySelectorAll('button')].map((b) => b.innerText),
+        inputDisabled: document.querySelector('#input').disabled,
+        placeholder: document.querySelector('#input').placeholder
+      })`);
+
+      // 点击预设 prompt 应填入输入框
+      await js(`(() => {
+        const b = [...document.querySelectorAll('button')].find((x) => x.innerText.includes('添加多对话功能'));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await waitFor(
+        () => js('document.querySelector("#input")?.value?.includes("多对话功能") === true'),
+        5000,
+        'prompt filled',
+      );
+      const pickedValue = await js('document.querySelector("#input").value');
+
+      // 清空后发送测试消息
       await js(`
         (() => {
           const el = document.querySelector('#input');
@@ -58,26 +86,24 @@ module.exports = async function hook({ app, win }) {
 
       const data = await js(`
         ({
-          status: document.querySelector('#status-text')?.textContent || '',
           messages: [...document.querySelectorAll('.msg')].map((el) => ({ cls: el.className, text: el.textContent })),
-          tools: [...document.querySelectorAll('.tool')].map((el) => ({
-            cls: el.className,
-            text: el.textContent,
-            result: el.querySelector('.tool-pre:last-child')?.textContent || ''
-          })),
+          tools: document.querySelectorAll('.tool').length,
           inputDisabled: document.querySelector('#input').disabled,
-          sendDisabled: document.querySelector('#send').disabled
+          sendDisabled: document.querySelector('#send').disabled,
+          inputValue: document.querySelector('#input').value
         })
       `);
+      data.home = home;
+      data.pickedValue = pickedValue;
 
       const ok =
+        home.starters.some((t) => t.includes('添加多对话功能')) &&
+        home.starters.some((t) => t.includes('做一个扫雷游戏')) &&
+        pickedValue.includes('多对话功能') &&
         Array.isArray(data.messages) &&
         data.messages.some((m) => m.cls.includes('user') && m.text === '测试 Electron 会话') &&
         data.messages.some((m) => m.cls.includes('assistant') && m.text.includes('electron done: 42')) &&
-        Array.isArray(data.tools) &&
-        data.tools.length >= 1 &&
-        data.tools[0].text.includes('eval') &&
-        data.tools[0].result.includes('42') &&
+        data.tools === 0 &&
         data.inputDisabled === false &&
         data.sendDisabled === true;
 
@@ -95,22 +121,28 @@ module.exports = async function hook({ app, win }) {
       return;
     }
 
-    // phase 2: verify history restored in UI
+    // phase 2: 默认无记忆，重启后回到首页，不恢复历史消息
     await waitFor(
-      () => js(`document.querySelectorAll('.msg').length >= 2`),
+      () => js('document.body.innerText.includes("添加多对话功能")'),
       15_000,
-      'restored history',
+      'home screen after restart',
     );
+    await sleep(400);
     const data = await js(`
       ({
-        status: document.querySelector('#status-text')?.textContent || '',
-        messages: [...document.querySelectorAll('.msg')].map((el) => ({ cls: el.className, text: el.textContent }))
+        messages: [...document.querySelectorAll('.msg')].map((el) => ({ cls: el.className, text: el.textContent })),
+        starters: [...document.querySelectorAll('button')].map((b) => b.innerText),
+        inputDisabled: document.querySelector('#input')?.disabled,
+        sendDisabled: document.querySelector('#send')?.disabled
       })
     `);
     const ok =
       Array.isArray(data.messages) &&
-      data.messages.some((m) => m.cls.includes('user') && m.text === '测试 Electron 会话') &&
-      data.messages.some((m) => m.cls.includes('assistant') && m.text.includes('electron done: 42'));
+      data.messages.length === 0 &&
+      data.starters.some((t) => t.includes('添加多对话功能')) &&
+      data.starters.some((t) => t.includes('做一个扫雷游戏')) &&
+      data.inputDisabled === false &&
+      data.sendDisabled === true;
     if (shotPath) {
       const image = await win.webContents.capturePage();
       fs.writeFileSync(shotPath, image.toPNG());
@@ -126,8 +158,6 @@ module.exports = async function hook({ app, win }) {
     try {
       const snap = await js(`({
         chat: document.querySelector('#chat')?.textContent || '',
-        status: document.querySelector('#status-text')?.textContent || '',
-        statusCls: document.querySelector('#status-dot')?.className || '',
         inputDisabled: document.querySelector('#input')?.disabled,
         sendDisabled: document.querySelector('#send')?.disabled,
         inputValue: document.querySelector('#input')?.value || ''

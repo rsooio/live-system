@@ -704,10 +704,16 @@ export class Kernel {
   }
 
   /** 运行时动态 import 的解析入口（由代码里的 import(...) 改写而来）。 */
-  async importModule(specifier: string, attributes?: Record<string, string>): Promise<any> {
+  async importModule(specifier: string, options?: Record<string, any>): Promise<any> { 
+    const importOptions =
+      options && typeof options === 'object' && Object.keys(options).length
+        ? options.with || options.assert
+          ? options
+          : { with: options }
+        : undefined;
     let target = String(specifier);
     if (target.startsWith('npm:')) {
-      return await this.importNpm(target, attributes);
+      return await this.importNpm(target, importOptions);
     }
     if (!target.startsWith('node:') && !target.startsWith('file:') && !target.startsWith('data:')) {
       try {
@@ -723,8 +729,7 @@ export class Kernel {
     if (target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target)) {
       target = pathToFileURL(target).href;
     }
-    const opts = attributes && Object.keys(attributes).length ? { with: attributes } : undefined;
-    return await import(target, opts as any);
+    return await import(target, importOptions as any);
   }
 
   private npmDir(spec: string): string {

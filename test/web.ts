@@ -163,9 +163,14 @@ try {
   assert.ok(chatJs.includes('/__live/vendor/hono/jsx/dom/index.js'));
   assert.ok(chatJs.includes('function ChatApp'));
 
+  assert.ok(chatJs.includes('添加多对话功能'));
+  assert.ok(chatJs.includes('做一个扫雷游戏'));
+  assert.ok(chatJs.includes('placeholder'));
+  assert.ok(chatJs.includes('i-lucide-messages-square'));
+
   const css = await (await fetch(url + '/__live/uno.css')).text();
   assert.ok(css.includes('h-screen'));
-  assert.ok(css.includes('bg-slate-950'));
+  assert.ok(css.includes('bg-neutral-50'));
 
   const vendor = await fetch(url + '/__live/vendor/hono/jsx/dom/index.js');
   assert.equal(vendor.status, 200);
@@ -189,9 +194,7 @@ try {
   const css2 = await (await fetch(url + '/__live/uno.css')).text();
   assert.ok(css2.includes('bg-blue-600'));
 
-  const appsHtml = await (await fetch(url + '/apps')).text();
-  assert.ok(appsHtml.includes('Web Counter'));
-  assert.ok(appsHtml.includes('/apps/web-counter/'));
+  assert.equal((await fetch(url + '/apps')).status, 404);
 
   const post = await fetch(url + '/apps/web-counter/api/state', {
     method: 'POST',
@@ -222,7 +225,7 @@ try {
   assert.ok(clientJs2.includes('function SecondView'));
   assert.deepEqual(await (await fetch(ready2.url + '/apps/second/api/state')).json(), { value: 9 });
   const history = (await (await fetch(ready2.url + '/__live/api/history')).json()) as any[];
-  assert.ok(Array.isArray(history) && history.some((m) => m.role === 'user' && m.content === '创建 web-counter'));
+  assert.deepEqual(history, [], '关闭后默认无对话记忆');
   await runtime2.close();
 
   console.log('web ok');
