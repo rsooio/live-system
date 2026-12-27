@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,13 +77,51 @@ if (!phase) {
   await assert.rejects(() => kernel.run('var fetch = 1;'), /保留的全局名/);
   assert.equal(typeof globalThis.fetch, 'function');
 
-  // 状态变化不经过 run 时也应被自动保存
+  // 应用版本回滚：只回滚定义，不改 state
+  globalThis.state.keepAcrossRollback = 'yes';
+  await kernel.run('state.keepAcrossRollback = "yes"; state.keepAcrossRollback');
+  const versionsBefore = kernel.appVersions();
+  const beforeVersion = versionsBefore.find((v) => v.current)!;
+  assert.ok(beforeVersion);
+  await kernel.run('function add(a, b) { return 999; } var brokenDef = 123;');
+  const afterBadVersion = kernel.appVersions().find((v) => v.current)!;
+  assert.ok(afterBadVersion.revision > beforeVersion.revision);
+  assert.equal(globalThis.add(3, 4), 999);
+  assert.equal(globalThis.brokenDef, 123);
+
+  const rolled = await kernel.rollbackApp(beforeVersion.revision);
+  assert.equal(rolled.from, afterBadVersion.revision);
+  assert.equal(rolled.to, beforeVersion.revision);
+  assert.equal(globalThis.add(3, 4), 12);
+  assert.equal(globalThis.brokenDef, undefined);
+  assert.equal(kernel.definitionsList().some((d) => d.name === 'brokenDef'), false);
+  assert.equal(kernel.sourceView().includes('brokenDef'), false);
+  assert.equal(globalThis.state.keepAcrossRollback, 'yes');
+  assert.equal(globalThis.state.answer, 42);
+  assert.equal(kernel.appVersions().find((v) => v.current)?.revision, beforeVersion.revision);
+  const historyCount = kernel.appVersions().length;
+  assert.equal(historyCount, versionsBefore.length + 1);
+
+  // 回滚后继续修改会追加新版本
+  await kernel.run('var afterRollback = 1; afterRollback');
+  assert.equal(kernel.appVersions().length, historyCount + 1);
+  assert.ok(kernel.appVersions().find((v) => v.current)!.revision > afterBadVersion.revision);
+
+  // 状态变化不经过 run 时也应被自动保存，且不产生新的应用版本
+  const revCount = kernel.appVersions().length;
   kernel.startAutoSave(50);
   globalThis.state.autoSaved = 'yes';
   await new Promise((resolve) => setTimeout(resolve, 160));
   kernel.stopAutoSave();
+  assert.equal(kernel.appVersions().length, revCount);
 
   assert.ok(existsSync(imagePath));
+  const rawImage = JSON.parse(readFileSync(imagePath, 'utf8'));
+  assert.equal(rawImage.version, 2);
+  assert.equal(typeof rawImage.runtime.state, 'string');
+  assert.ok(Array.isArray(rawImage.app.definitions));
+  assert.ok(Array.isArray(rawImage.history));
+  assert.equal(rawImage.app.definitions.some((d: any) => d.name === 'state'), false);
   console.log('phase1 ok');
 } else if (phase === 'phase2') {
   const imagePath = process.env.SMOKE_IMAGE!;
@@ -97,7 +135,12 @@ if (!phase) {
   assert.equal(globalThis.pathNs.join('p', 'q'), 'p/q');
   assert.equal(globalThis.state.answer, 42);
   assert.equal(globalThis.state.autoSaved, 'yes');
+  assert.equal(globalThis.state.keepAcrossRollback, 'yes');
   assert.deepEqual(globalThis.state.nested.arr, [1, 2, 3]);
+  assert.equal(globalThis.afterRollback, 1);
+  assert.equal('brokenDef' in globalThis, false);
+  assert.equal(globalThis.add(3, 4), 12);
+  assert.ok(kernel.appVersions().length >= 2);
   assert.equal(typeof globalThis.add, 'function');
   assert.equal(typeof globalThis.mul, 'function');
   assert.equal(typeof globalThis.evalTool, 'function');

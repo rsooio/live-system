@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -29,11 +29,24 @@ interface ImportDef {
 
 type Def = FunctionDef | DataDef | ImportDef;
 
-interface Image {
-  version: 1;
-  savedAt: string;
+interface AppSnapshot {
+  revision: number;
+  at: string;
   definitions: Def[];
-  state: string;
+}
+
+interface Image {
+  version: 2;
+  savedAt: string;
+  runtime: {
+    state: string;
+  };
+  app: AppSnapshot;
+  history: AppSnapshot[];
+}
+
+function fingerprintDefs(defs: Def[]): string {
+  return JSON.stringify([...defs].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
 }
 
 const RESERVED = new Set(['state', '__kernel', '__kernel_stash']);
@@ -231,6 +244,11 @@ export class Kernel {
   private readonly requireFromCwd = createRequire(path.join(process.cwd(), '__live_runtime__.cjs'));
   private readonly npmInstalls = new Map<string, Promise<void>>();
   private readonly moduleOrigins = new WeakMap<object, { specifier: string; attributes?: Record<string, string> }>();
+  private appRevision = 0;
+  private appHistory: AppSnapshot[] = [];
+  private lastAppFingerprint = '';
+  private readonly historyLimit = 100;
+  private readonly removed = new Set<string>();
 
   constructor(opts: { imagePath: string; state?: Record<string, any> }) {
     this.imagePath = path.resolve(opts.imagePath);
@@ -491,19 +509,50 @@ export class Kernel {
     this.save();
   }
 
-  /** 从持久化 image 恢复定义与 state。 */
+  /** 从持久化 image 恢复应用定义与运行时 state。 */
   async restoreImage(): Promise<void> {
     if (!existsSync(this.imagePath)) throw new Error(`image 不存在: ${this.imagePath}`);
-    const image = JSON.parse(readFileSync(this.imagePath, 'utf8')) as Image;
-    if (image.version !== 1 || !Array.isArray(image.definitions)) {
+    const raw = JSON.parse(readFileSync(this.imagePath, 'utf8')) as any;
+    let image: Image;
+    if (raw?.version === 1 && Array.isArray(raw.definitions)) {
+      const at = String(raw.savedAt ?? new Date().toISOString());
+      const snap: AppSnapshot = { revision: 1, at, definitions: raw.definitions };
+      image = { version: 2, savedAt: at, runtime: { state: raw.state }, app: snap, history: [snap] };
+    } else if (raw?.version === 2 && raw.runtime && raw.app && Array.isArray(raw.app.definitions) && Array.isArray(raw.history)) {
+      image = raw as Image;
+    } else {
       throw new Error('不支持的 image 格式');
     }
 
     this.definitions.clear();
-    for (const def of image.definitions) {
+    this.removed.clear();
+    await this.applyDefinitions(image.app.definitions);
+
+    const restoredState = v8.deserialize(Buffer.from(image.runtime.state, 'base64')) as Record<string, any>;
+    for (const key of Object.keys(this.state)) delete this.state[key];
+    if (restoredState && typeof restoredState === 'object') Object.assign(this.state, restoredState);
+
+    this.appHistory = image.history.length ? image.history : [image.app];
+    this.appRevision = image.app.revision;
+    if (!this.appHistory.some((s) => s.revision === this.appRevision)) this.appHistory.push(image.app);
+    this.definitions = new Map(image.app.definitions.map((d) => [d.name, d]));
+    this.lastAppFingerprint = fingerprintDefs(image.app.definitions);
+    this.capture();
+    this.lastAppFingerprint = fingerprintDefs([...this.definitions.values()]);
+    this.save();
+  }
+
+  /** 将一份应用定义集合应用到当前全局作用域（保持 state 不变）。 */
+  private async applyDefinitions(defs: Def[]): Promise<void> {
+    const targetNames = new Set(defs.map((d) => d.name));
+    for (const name of [...this.definitions.keys()]) {
+      if (!targetNames.has(name)) this.removeDefinition(name);
+    }
+    for (const def of defs) {
       if (!NAME_RE.test(def.name) || RESERVED.has(def.name) || this.baseline.has(def.name)) {
         throw new Error(`image 中出现非法或保留定义名: ${def.name}`);
       }
+      this.removed.delete(def.name);
       if (def.kind === 'function') {
         await this.run(`var ${def.name} = (\n${def.source}\n);`, {
           capture: false,
@@ -513,30 +562,67 @@ export class Kernel {
         });
       } else if (def.kind === 'import') {
         const value = await this.importModule(def.specifier, def.attributes);
-        Object.defineProperty(globalThis, def.name, {
-          value,
-          writable: true,
-          configurable: true,
-          enumerable: true,
-        });
+        (globalThis as any)[def.name] = value;
       } else {
         const value = v8.deserialize(Buffer.from(def.value, 'base64'));
-        Object.defineProperty(globalThis, def.name, {
-          value,
-          writable: true,
-          configurable: true,
-          enumerable: true,
-        });
+        (globalThis as any)[def.name] = value;
       }
-      this.definitions.set(def.name, def);
     }
+    this.definitions = new Map(defs.map((d) => [d.name, d]));
+  }
 
-    const restoredState = v8.deserialize(Buffer.from(image.state, 'base64')) as Record<string, any>;
-    for (const key of Object.keys(this.state)) delete this.state[key];
-    if (restoredState && typeof restoredState === 'object') Object.assign(this.state, restoredState);
+  private removeDefinition(name: string): void {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+    let deleted = false;
+    if (desc?.configurable) {
+      try {
+        deleted = delete (globalThis as any)[name];
+      } catch {
+        deleted = false;
+      }
+    }
+    if (!deleted) {
+      try {
+        (globalThis as any)[name] = undefined;
+      } catch {
+        /* ignore */
+      }
+      this.removed.add(name);
+    }
+    this.definitions.delete(name);
+  }
 
+  /** 当前应用版本列表（不包含 state）。 */
+  appVersions(): Array<{ revision: number; at: string; current: boolean; definitions: number }> {
+    return this.appHistory.map((s) => ({
+      revision: s.revision,
+      at: s.at,
+      current: s.revision === this.appRevision,
+      definitions: s.definitions.length,
+    }));
+  }
+
+  /** 回滚应用定义到指定版本（缺省上一版）；只改定义，不改 state。 */
+  async rollbackApp(revision?: number): Promise<{ from: number; to: number }> {
+    const from = this.appRevision;
+    let target: AppSnapshot | undefined;
+    if (revision == null) {
+      target = this.appHistory
+        .filter((s) => s.revision < from)
+        .sort((a, b) => b.revision - a.revision)[0];
+    } else {
+      target = this.appHistory.find((s) => s.revision === Number(revision));
+    }
+    if (!target) {
+      throw new Error(revision == null ? '没有更早的应用版本可回滚' : `找不到应用版本 ${revision}`);
+    }
     this.capture();
+    await this.applyDefinitions(target.definitions);
+    this.definitions = new Map(target.definitions.map((d) => [d.name, d]));
+    this.appRevision = target.revision;
+    this.lastAppFingerprint = fingerprintDefs([...this.definitions.values()]);
     this.save();
+    return { from, to: target.revision };
   }
 
   /** 扫描 globalThis，捕获所有非基线全局定义为函数源码或数据快照。 */
@@ -544,8 +630,12 @@ export class Kernel {
     const current = new Set<string>();
     for (const name of Object.getOwnPropertyNames(globalThis)) {
       if (this.baseline.has(name) || RESERVED.has(name)) continue;
-      current.add(name);
       const value = (globalThis as any)[name];
+      if (this.removed.has(name)) {
+        if (value === undefined) continue;
+        this.removed.delete(name);
+      }
+      current.add(name);
       try {
         if (typeof value === 'function') {
           const source = Function.prototype.toString.call(value);
@@ -563,6 +653,15 @@ export class Kernel {
             ...(origin.attributes && Object.keys(origin.attributes).length ? { attributes: origin.attributes } : {}),
           });
         } else {
+          const existing = this.definitions.get(name);
+          if (existing && existing.kind === 'data') {
+            try {
+              const prevValue = v8.deserialize(Buffer.from(existing.value, 'base64'));
+              if (isDeepStrictEqual(prevValue, value)) continue;
+            } catch {
+              /* reserialize */
+            }
+          }
           const buf = v8.serialize(value);
           this.definitions.set(name, { name, kind: 'data', value: buf.toString('base64') });
         }
@@ -604,15 +703,39 @@ export class Kernel {
     return [...this.definitions.values()].map((d) => ({ name: d.name, kind: d.kind }));
   }
 
-  /** 原子写入 image；没有变化时跳过。 */
+  /** 原子写入 image：应用定义变更追加版本，state 单独保存、不进入应用版本。 */
   save(): boolean {
     try {
       const stateBuf = v8.serialize(this.state);
+      const now = new Date().toISOString();
+      const defs = [...this.definitions.values()];
+      const fp = fingerprintDefs(defs);
+
+      if (fp !== this.lastAppFingerprint) {
+        const maxRev = this.appHistory.reduce((m, s) => Math.max(m, s.revision), 0);
+        const revision = Math.max(maxRev, this.appRevision) + 1;
+        this.appRevision = revision;
+        this.appHistory.push({ revision, at: now, definitions: defs });
+        this.lastAppFingerprint = fp;
+        if (this.appHistory.length > this.historyLimit) {
+          this.appHistory = this.appHistory.slice(-this.historyLimit);
+        }
+      }
+
+      let current = this.appHistory.find((s) => s.revision === this.appRevision);
+      if (!current) {
+        this.appRevision = Math.max(1, this.appRevision);
+        current = { revision: this.appRevision, at: now, definitions: defs };
+        this.appHistory.push(current);
+        this.lastAppFingerprint = fp;
+      }
+
       const image: Image = {
-        version: 1,
-        savedAt: new Date().toISOString(),
-        definitions: [...this.definitions.values()],
-        state: stateBuf.toString('base64'),
+        version: 2,
+        savedAt: now,
+        runtime: { state: stateBuf.toString('base64') },
+        app: current,
+        history: this.appHistory,
       };
       const withoutTime = JSON.stringify({ ...image, savedAt: '' });
       if (withoutTime === this.lastSaved) return false;

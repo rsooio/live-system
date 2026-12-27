@@ -42,9 +42,10 @@ globalThis（唯一持久作用域）
 ├── tools                     ← 暴露给 LLM 的 3 个工具 schema
 └── complete / invoke / ask / main ...（agent 循环与 REPL）
 
-workspace/image.json
-├── definitions: 函数源码 / 全局数据快照
-└── state: v8 序列化数据
+workspace/image.json（version 2）
+├── runtime.state           ← 运行时状态，独立持久化，不属于应用版本
+├── app                     ← 当前应用版本：{ revision, at, definitions }
+└── history[]               ← 应用定义版本快照列表（不包含 state）
 ```
 
 `eval` 使用 Node inspector 的 `Runtime.evaluate({ replMode: true })` 在全局作用域执行代码：
@@ -69,16 +70,20 @@ workspace/image.json
 
 没有 `define`：在 `eval` 中直接写顶层 `var` / `function` 即可更新定义，系统自动持久化。
 
-## 自动保存与恢复
+## 自动保存、应用版本与回滚
 
 每次 `kernel.run()` 结束后系统自动扫描 `globalThis`：
 
 - 函数/类表达式：用 `Function.prototype.toString()` 保存源码，恢复时重新定义
 - 其他全局数据：用 `v8.serialize()` 保存值快照
-- `state`：每次保存时做 `v8.serialize()` 快照
+- `import("node:...")` / `import("npm:...")` 的模块 namespace：记录为 `kind: "import"`，恢复时重新导入
+- 应用定义内容变化时自动追加一个新应用版本到 `history`；`state` 变化只更新 `runtime.state`，不产生新的应用版本
+- 运行时可以调用 `appVersions()` 查看应用版本，调用 `await rollbackApp(revision?)` 回滚应用定义（缺省回滚到上一版）
+- 回滚只恢复定义，不改 `state`；回滚本身不追加新版本，当前指针指向目标版本；之后继续修改定义会追加新的版本号
+- 被回滚移除的定义从定义列表、源码视图和 image 中消失；由于顶层 `var/function` 全局属性不可配置，运行时会把它们的值置为 `undefined` 并作为墓碑屏蔽
 - 另外每 500ms 轮询一次，捕获不经过 `eval` 的 `state` / 全局变化（例如 agent 循环直接写 `state.messages`）
 - 写入 `workspace/image.json` 为临时文件 + rename 的原子替换
-- 重启时恢复定义、还原 `state` 对象内容
+- 重启时恢复当前应用定义，再把 `runtime.state` 还原到同一个 `state` 对象
 
 系统还会保护启动时已有的 Node/JS 标准全局（`process`、`fetch`、`console`、`Object` 等）和保留名 `state`、`__kernel`，禁止被重定义。
 
@@ -99,6 +104,6 @@ workspace/image.json
 | `src/kernel.ts` | 宿主内核：inspector `replMode` 全局执行、定义捕获、image 读写、自动保存、基线保护、动态 import 改写 |
 | `src/main.ts` | 入口：加载/恢复 image，启动自动保存，调用运行时的 `main()` |
 | `seed/core.js` | 运行时内的核心定义：`eval/search/read` 工具、LLM 调用、agent 循环、REPL |
-| `test/smoke.ts` | 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、自动保存、跨进程恢复 |
-| `workspace/image.json` | 自动生成的运行时 image，已忽略 |
+| `test/smoke.ts` | 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、应用回滚、自动保存、跨进程恢复 |
+| `workspace/image.json` | 自动生成的运行时 image（runtime.state + app + history），已忽略 |
 | `workspace/npm/` | `npm:` 导入的自动安装缓存，按包/版本隔离，已忽略 |

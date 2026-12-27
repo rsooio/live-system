@@ -160,6 +160,7 @@ function getSystemPrompt() {
 - 持久定义使用顶层 var / function；顶层 let/const 可在当前会话使用和重声明，但不进入 globalThis，也不会写入 image。不要写 import/export 声明。
 - 不要把模块对象、native/bound 函数、闭包隐藏状态作为全局定义；可持久数据放 state，函数保持对外部全局名/state 的引用。
 - 代码（全局函数源码和可序列化全局数据）与 state 由系统自动捕获并保存到 image，重启后自动恢复；不要尝试手动保存文件。
+- state 是运行时状态，独立于应用版本保存；应用定义（函数/全局数据/import）变更会自动追加应用版本。可以用 appVersions() 查看版本列表，用 await rollbackApp(revision?) 回滚应用定义（缺省回滚到上一版）；回滚不会改动 state。
 - 不要覆盖保留名 state、__kernel、__kernel_stash 或任何 Node/JS 标准全局（如 process、fetch、console、Object、Promise 等）。
 
 工具：
@@ -245,6 +246,14 @@ async function ask(input) {
     console.error('\nError: ' + msg);
     return 'Error: ' + msg;
   }
+}
+
+function appVersions() {
+  return __kernel.appVersions();
+}
+
+async function rollbackApp(revision) {
+  return await __kernel.rollbackApp(revision);
 }
 
 async function main() {

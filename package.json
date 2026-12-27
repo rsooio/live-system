@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "play": "node --disable-warning=ExperimentalWarning src/main.ts",
     "start": "node --disable-warning=ExperimentalWarning src/main.ts",
     "test": "node --disable-warning=ExperimentalWarning test/smoke.ts",
     "reset": "rm -rf workspace"
