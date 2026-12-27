@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Kernel } from '../src/kernel.ts';
+
+const seedFile = fileURLToPath(new URL('../seed/core.js', import.meta.url));
+const phase = process.env.SMOKE_PHASE;
+
+if (!phase) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'live-runtime-'));
+  const imagePath = path.join(dir, 'image.json');
+  try {
+    for (const p of ['phase1', 'phase2']) {
+      const res = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(import.meta.url)], {
+        cwd: path.dirname(path.dirname(fileURLToPath(import.meta.url))),
+        env: { ...process.env, SMOKE_PHASE: p, SMOKE_IMAGE: imagePath },
+        stdio: 'inherit',
+      });
+      if (res.status !== 0) process.exit(res.status ?? 1);
+    }
+    assert.ok(existsSync(imagePath), 'image 文件应存在');
+    console.log('smoke ok');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+} else if (phase === 'phase1') {
+  const imagePath = process.env.SMOKE_IMAGE!;
+  const kernel = new Kernel({ imagePath });
+  await kernel.loadSeed(seedFile);
+
+  assert.equal(globalThis.state, kernel.state);
+  assert.equal(typeof globalThis.ask, 'function');
+  assert.equal(typeof globalThis.evalTool, 'function');
+  assert.equal(typeof globalThis.main, 'function');
+  assert.deepEqual(
+    globalThis.tools.map((t: any) => t.function.name),
+    ['eval', 'search', 'read'],
+  );
+
+  assert.equal(await kernel.run('1 + 2'), 3);
+  assert.equal(await kernel.run('var x = 10; x'), 10);
+  assert.equal(globalThis.x, 10);
+  assert.equal(await kernel.run('function add(a, b) { return a + b + x; } add(1, 2)'), 13);
+  assert.equal(await kernel.run('var x = 20; add(1, 2)'), 23);
+
+  const out = JSON.parse(await kernel.run('evalTool({ code: "var y = 5; y * 2" })'));
+  assert.equal(out.result, 10);
+  assert.equal(globalThis.y, 5);
+
+  assert.equal(await kernel.run('var mul = (a, b) => a * b; mul(6, 7)'), 42);
+  assert.equal(await kernel.run('function add(a, b) { return a * b; } add(3, 4)'), 12);
+
+  const search = String(await kernel.run('searchTool({ pattern: "function add", context: 0 })'));
+  assert.ok(search.includes('function add'));
+  const read = String(await kernel.run('readTool({ start_line: 1, end_line: 3 })'));
+  assert.ok(read.includes('| function'));
+
+  assert.equal(await kernel.run('state.answer = 42; state.nested = { arr: [1, 2] }; state.answer'), 42);
+  assert.equal(await kernel.run('state.nested.arr.push(3); state.nested.arr.length'), 3);
+
+  assert.throws(() => kernel.compile('var = ;'), /SyntaxError|Unexpected/);
+  await assert.rejects(() => kernel.run('var fetch = 1;'), /保留的全局名/);
+  assert.equal(typeof globalThis.fetch, 'function');
+
+  // 状态变化不经过 run 时也应被自动保存
+  kernel.startAutoSave(50);
+  globalThis.state.autoSaved = 'yes';
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  kernel.stopAutoSave();
+
+  assert.ok(existsSync(imagePath));
+  console.log('phase1 ok');
+} else if (phase === 'phase2') {
+  const imagePath = process.env.SMOKE_IMAGE!;
+  const kernel = new Kernel({ imagePath });
+  await kernel.restoreImage();
+
+  assert.equal(globalThis.x, 20);
+  assert.equal(globalThis.y, 5);
+  assert.equal(globalThis.state.answer, 42);
+  assert.equal(globalThis.state.autoSaved, 'yes');
+  assert.deepEqual(globalThis.state.nested.arr, [1, 2, 3]);
+  assert.equal(typeof globalThis.add, 'function');
+  assert.equal(typeof globalThis.mul, 'function');
+  assert.equal(typeof globalThis.evalTool, 'function');
+  assert.equal(await kernel.run('add(3, 4)'), 12);
+  assert.equal(await kernel.run('mul(6, 7)'), 42);
+  assert.equal(await kernel.run('state.answer + state.nested.arr.length'), 45);
+
+  const out = JSON.parse(String(await kernel.run('evalTool({ code: "x + y" })')));
+  assert.equal(out.result, 25);
+  console.log('phase2 ok');
+}

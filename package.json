@@ -1,16 +1,12 @@
 {
   "name": "live-system",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "play": "node --disable-warning=ExperimentalWarning src/main.ts",
-    "test": "node --disable-warning=ExperimentalWarning src/live-smoke.ts && node --disable-warning=ExperimentalWarning src/file-smoke.ts && node --disable-warning=ExperimentalWarning src/system-smoke.ts",
-    "test:live": "node --disable-warning=ExperimentalWarning src/live-smoke.ts",
-    "reset:agent": "rm -f workspace/defs.db workspace/defs.db-wal workspace/defs.db-shm workspace/defs.ts",
-    "reset:defs": "rm -f workspace/defs.db workspace/defs.db-wal workspace/defs.db-shm workspace/defs.ts"
-  },
-  "dependencies": {
-    "fzf": "^0.5.2"
+    "start": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "test": "node --disable-warning=ExperimentalWarning test/smoke.ts",
+    "reset": "rm -rf workspace"
   }
 }

@@ -1,0 +1,267 @@
+// live runtime 的核心定义。整份文件在 globalThis 中作为普通脚本执行一次，
+// 之后所有修改都由 eval 直接对同一个全局作用域完成，系统自动保存代码与 state。
+
+function serialize(value) {
+  if (value === undefined) return null;
+  if (typeof value === 'function') return '[Function ' + (value.name || 'anonymous') + ']';
+  if (typeof value === 'bigint') return String(value) + 'n';
+  if (typeof value === 'symbol') return value.toString();
+  try {
+    return JSON.parse(
+      JSON.stringify(value, (_, v) => {
+        if (typeof v === 'function') return '[Function ' + (v.name || 'anonymous') + ']';
+        if (typeof v === 'bigint') return String(v) + 'n';
+        if (typeof v === 'symbol') return v.toString();
+        return v;
+      }) ?? 'null',
+    );
+  } catch {
+    return String(value);
+  }
+}
+
+function truncate(text, max = 12000) {
+  const s = String(text ?? '');
+  return s.length > max ? s.slice(0, max) + `\n... (${s.length - max} chars truncated)` : s;
+}
+
+function sourceLines() {
+  return __kernel.sourceView().split('\n');
+}
+
+function searchTool(args) {
+  const pattern = String(args && args.pattern != null ? args.pattern : '');
+  if (!pattern) return 'Error: pattern 不能为空';
+  let re;
+  try {
+    re = new RegExp(pattern, 'i');
+  } catch (error) {
+    return 'Error: 无效正则: ' + (error && error.message ? error.message : error);
+  }
+  const context = Math.max(0, Math.min(10, Number(args && args.context != null ? args.context : 2) || 0));
+  const lines = sourceLines();
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) if (re.test(lines[i])) hits.push(i);
+  if (!hits.length) return 'no matches';
+  const shown = new Set();
+  const out = [];
+  for (const h of hits.slice(0, 80)) {
+    const a = Math.max(0, h - context);
+    const b = Math.min(lines.length - 1, h + context);
+    for (let i = a; i <= b; i++) {
+      if (shown.has(i)) continue;
+      shown.add(i);
+      out.push(`${String(i + 1).padStart(5, ' ')}| ${lines[i]}`);
+    }
+    out.push('--');
+  }
+  if (hits.length > 80) out.push(`... (${hits.length} matches total)`);
+  return truncate(out.join('\n'));
+}
+
+function readTool(args) {
+  const lines = sourceLines();
+  const start = Math.max(1, Math.floor(Number(args && args.start_line != null ? args.start_line : 1)) || 1);
+  if (start > lines.length) return `Error: start_line ${start} 超过总行数 ${lines.length}`;
+  const requested = args && args.end_line != null ? Math.floor(Number(args.end_line)) - start + 1 : 200;
+  const span = Math.max(1, Math.min(Number.isFinite(requested) ? requested : 200, 400));
+  const end = Math.min(lines.length, start + span - 1);
+  const out = [];
+  for (let i = start; i <= end; i++) out.push(`${String(i).padStart(5, ' ')}| ${lines[i - 1]}`);
+  if (end < lines.length) out.push(`... (${lines.length} lines total)`);
+  return truncate(out.join('\n'));
+}
+
+async function evalTool(args) {
+  const code = String(args && args.code != null ? args.code : '');
+  if (!code.trim()) return 'Error: code 不能为空';
+  const util = process.getBuiltinModule('node:util');
+  const logs = [];
+  const record = (...parts) => {
+    logs.push(parts.map((x) => (typeof x === 'string' ? x : util.inspect(x, { depth: 4, breakLength: 120 }))).join(' '));
+  };
+  const original = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+  console.log = record;
+  console.info = record;
+  console.warn = record;
+  console.error = record;
+  try {
+    const value = await __kernel.run(code);
+    const payload = { result: serialize(value) };
+    if (logs.length) payload.logs = logs;
+    return JSON.stringify(payload, null, 2);
+  } catch (error) {
+    const msg = error && error.message ? error.message : String(error);
+    return `Error: ${msg}\n${error && error.stack ? error.stack : ''}${logs.length ? '\nlogs:\n' + logs.join('\n') : ''}`;
+  } finally {
+    console.log = original.log;
+    console.info = original.info;
+    console.warn = original.warn;
+    console.error = original.error;
+  }
+}
+
+var tools = [
+  {
+    type: 'function',
+    function: {
+      name: 'eval',
+      description:
+        '在当前全局运行时作用域执行 JS/TS 脚本。顶层 var/function 声明会直接创建或更新全局定义；最后一个表达式的值作为结果返回，Promise 会自动 await。没有顶层 return/await；需要异步多步时用 (async () => { ... })()。代码与 state 由系统自动保存。',
+      parameters: {
+        type: 'object',
+        properties: {
+          code: { type: 'string', description: '要执行的顶层脚本/表达式' },
+        },
+        required: ['code'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search',
+      description: '在当前运行时的源码视图中按正则逐行搜索，返回带行号的匹配行和上下文。',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string' },
+          context: { type: 'integer', description: '上下文行数，默认 2' },
+        },
+        required: ['pattern'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read',
+      description: '读取当前运行时源码视图的行片段，返回带行号的内容。',
+      parameters: {
+        type: 'object',
+        properties: {
+          start_line: { type: 'integer' },
+          end_line: { type: 'integer' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+function getSystemPrompt() {
+  return `你是运行在 live runtime 中的编程 agent。整个系统只有一个持久全局作用域 globalThis；没有文件模块、没有 import/export、没有 define/save 工具。
+
+运行时约定：
+- 所有定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。
+- 顶层定义只用 var / function；不要用顶层 let/const（不会进入全局对象），不要写顶层 return/await/import/export；需要异步多步或返回值时用 (async () => { ... })()，需要 Node 模块时在函数内用 await import("node:...") 或 process.getBuiltinModule("node:...")。
+- 不要把模块对象、native/bound 函数、闭包隐藏状态作为全局定义；可持久数据放 state，函数保持对外部全局名/state 的引用。
+- 代码（全局函数源码和可序列化全局数据）与 state 由系统自动捕获并保存到 image，重启后自动恢复；不要尝试手动保存文件。
+- 不要覆盖保留名 state、__kernel 或任何 Node/JS 标准全局（如 process、fetch、console、Object、Promise 等）。
+
+工具：
+- eval(code)：在全局作用域执行脚本，返回最后一个表达式的结果（Promise 自动 await）；这是修改定义和测试的主要方式。
+- search(pattern, context?)：在当前运行时源码视图中搜索。
+- read(start_line?, end_line?)：读取源码视图的行片段。
+
+只保留必要的定义；修改后直接调用测试，系统会自动持久化。`;
+}
+
+async function complete(messages, toolDefs) {
+  const apiKey = process.env.DEEPSEEK_API_KEY;
+  if (!apiKey) throw new Error('DEEPSEEK_API_KEY is not set');
+  const endpoint = process.env.DEEPSEEK_ENDPOINT || 'https://api.deepseek.com/chat/completions';
+  const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
+  const body = { model, messages };
+  if (toolDefs && toolDefs.length) {
+    body.tools = toolDefs;
+    body.tool_choice = 'auto';
+  }
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + apiKey },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error('DeepSeek API ' + response.status + ': ' + text);
+  const data = JSON.parse(text);
+  const message = data && data.choices && data.choices[0] && data.choices[0].message;
+  if (!message) throw new Error('unexpected DeepSeek response: ' + text.slice(0, 300));
+  return message;
+}
+
+async function invoke(name, rawArgs) {
+  let args = {};
+  try {
+    args = rawArgs ? JSON.parse(rawArgs) : {};
+  } catch (error) {
+    return `Error: invalid JSON arguments: ${error && error.message ? error.message : error}`;
+  }
+  switch (name) {
+    case 'eval':
+      return await evalTool(args);
+    case 'search':
+      return searchTool(args);
+    case 'read':
+      return readTool(args);
+    default:
+      return 'Error: unknown tool ' + name;
+  }
+}
+
+async function ask(input) {
+  if (!state.messages) state.messages = [];
+  const messages = state.messages;
+  const system = { role: 'system', content: getSystemPrompt() };
+  if (messages[0] && messages[0].role === 'system') messages[0] = system;
+  else messages.unshift(system);
+  messages.push({ role: 'user', content: String(input == null ? '' : input) });
+  try {
+    for (;;) {
+      const message = await complete(messages, tools);
+      const assistant = { role: 'assistant', content: message.content || '' };
+      if (message.tool_calls && message.tool_calls.length) assistant.tool_calls = message.tool_calls;
+      messages.push(assistant);
+      if (message.content) console.log('\nassistant> ' + message.content);
+      if (!message.tool_calls || !message.tool_calls.length) return message.content || '';
+      for (const call of message.tool_calls) {
+        const name = call && call.function && call.function.name ? call.function.name : 'unknown';
+        const args = String(call && call.function && call.function.arguments ? call.function.arguments : '{}');
+        console.log(`  -> ${name} ${args.slice(0, 240)}`);
+        let result;
+        try {
+          result = String(await invoke(name, args));
+        } catch (error) {
+          result = 'tool error: ' + (error && error.message ? error.message : error);
+        }
+        messages.push({ role: 'tool', tool_call_id: call.id, content: result });
+      }
+    }
+  } catch (error) {
+    const msg = error && error.message ? error.message : String(error);
+    console.error('\nError: ' + msg);
+    return 'Error: ' + msg;
+  }
+}
+
+async function main() {
+  const readline = process.getBuiltinModule('node:readline/promises');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  let closed = false;
+  rl.on('close', () => {
+    closed = true;
+  });
+  console.log('live runtime ready（Ctrl+D 退出）');
+  rl.setPrompt('you> ');
+  rl.prompt();
+  try {
+    for await (const line of rl) {
+      if (line.trim()) await ask(line.trim());
+      if (!closed) rl.prompt();
+    }
+  } finally {
+    rl.close();
+  }
+}
