@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
@@ -7,81 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
 import ts from 'typescript';
 import * as inspector from 'node:inspector';
-import v8 from 'node:v8';
-
-interface FunctionDef {
-  name: string;
-  kind: 'function';
-  source: string;
-}
-
-interface DataDef {
-  name: string;
-  kind: 'data';
-  value: string;
-}
-
-interface ImportDef {
-  name: string;
-  kind: 'import';
-  specifier: string;
-  attributes?: Record<string, string>;
-}
-
-type Def = FunctionDef | DataDef | ImportDef;
-
-interface AppSnapshot {
-  revision: number;
-  at: string;
-  definitions: Def[];
-}
-
-interface DefChangeRecord {
-  name: string;
-  def: Def | null;
-}
-
-interface RevisionRecord {
-  revision: number;
-  at: string;
-  changes: DefChangeRecord[];
-}
-
-interface Image {
-  version: 4;
-  savedAt: string;
-  current: number;
-  base: AppSnapshot;
-  revisions: RevisionRecord[];
-}
-
-interface StateFile {
-  version: 1;
-  savedAt: string;
-  state: string;
-}
-
-function materializeHistory(raw: any): AppSnapshot[] {
-  const base: AppSnapshot = {
-    revision: Number(raw.base.revision),
-    at: String(raw.base.at),
-    definitions: raw.base.definitions as Def[],
-  };
-  const snapshots: AppSnapshot[] = [base];
-  const current = new Map<string, Def>(base.definitions.map((d) => [d.name, d]));
-  for (const rev of raw.revisions || []) {
-    for (const change of rev.changes || []) {
-      if (change.def === null) current.delete(change.name);
-      else current.set(change.name, change.def);
-    }
-    snapshots.push({
-      revision: Number(rev.revision),
-      at: String(rev.at),
-      definitions: [...current.values()],
-    });
-  }
-  return snapshots;
-}
+import { DatabaseSync } from 'node:sqlite';
 
 /** 稳定的 JSON 编解码器：不依赖 V8 内部序列化版本，跨 Node/Electron 版本可读。 */
 export function encodeValue(value: unknown): string {
@@ -201,44 +127,11 @@ export function decodeValue(text: string): any {
   return dec(root);
 }
 
-function convertLegacyDataDefs(defs: any[]): Def[] {
-  return defs.map((def) => {
-    if (def && def.kind === 'data' && typeof def.value === 'string') {
-      try {
-        const value = v8.deserialize(Buffer.from(def.value, 'base64'));
-        return { name: def.name, kind: 'data', value: encodeValue(value) } as DataDef;
-      } catch {
-        return def as Def;
-      }
-    }
-    return def as Def;
-  });
-}
-
-function decodeLegacyState(state: string): string {
-  try {
-    return encodeValue(v8.deserialize(Buffer.from(state, 'base64')));
-  } catch {
-    return state;
-  }
-}
-
-function fingerprintDefs(defs: Def[]): string {
-  return JSON.stringify([...defs].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
-}
-
 interface SnapshotMeta {
   revision: number;
   at: string;
   note: string;
-  file: string;
   definitions: number;
-}
-
-interface HistoryIndex {
-  version: 1;
-  current: number;
-  snapshots: SnapshotMeta[];
 }
 
 interface ParsedDefinitionSources {
@@ -331,62 +224,6 @@ function mergeAssignmentSource(oldSource: string | undefined, name: string, rhs:
     }
   }
   return `var ${name} = ${rhs};`;
-}
-
-function toJsExpression(v: any): string {
-  if (v === undefined) return 'undefined';
-  if (v === null) return 'null';
-  if (typeof v === 'number') {
-    if (Number.isNaN(v)) return 'NaN';
-    if (v === Infinity) return 'Infinity';
-    if (v === -Infinity) return '-Infinity';
-    if (Object.is(v, -0)) return '-0';
-    return String(v);
-  }
-  if (typeof v === 'bigint') return `${v}n`;
-  if (typeof v === 'string' || typeof v === 'boolean') return JSON.stringify(v);
-  if (v instanceof Date) return `new Date(${JSON.stringify(v.toISOString())})`;
-  if (v instanceof RegExp) return `new RegExp(${JSON.stringify(v.source)}, ${JSON.stringify(v.flags)})`;
-  if (Buffer.isBuffer(v)) return `Buffer.from(${JSON.stringify(v.toString('base64'))}, 'base64')`;
-  if (v instanceof Uint8Array) {
-    return `new Uint8Array(Buffer.from(${JSON.stringify(Buffer.from(v).toString('base64'))}, 'base64'))`;
-  }
-  if (Array.isArray(v)) return `[${v.map(toJsExpression).join(', ')}]`;
-  if (v instanceof Map) {
-    return `new Map([${[...v].map(([k, val]) => `[${toJsExpression(k)}, ${toJsExpression(val)}]`).join(', ')}])`;
-  }
-  if (v instanceof Set) return `new Set([${[...v].map(toJsExpression).join(', ')}])`;
-  if (typeof v === 'object') {
-    return `({ ${Object.entries(v)
-      .map(([k, val]) => `${JSON.stringify(k)}: ${toJsExpression(val)}`)
-      .join(', ')} })`;
-  }
-  return 'undefined';
-}
-
-/** 把旧版 image 中的 definitions 转成完整 TS/JS 源码定义（仅用于迁移）。 */
-function legacyDefinitionsToSource(defs: any[]): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const def of defs || []) {
-    if (!def || !def.name) continue;
-    try {
-      if (def.kind === 'function') {
-        out.set(def.name, `var ${def.name} = (\n${def.source}\n);`);
-      } else if (def.kind === 'import') {
-        const attrs =
-          def.attributes && Object.keys(def.attributes).length
-            ? ', ' + JSON.stringify(def.attributes)
-            : '';
-        out.set(def.name, `var ${def.name} = await import(${JSON.stringify(def.specifier)}${attrs});`);
-      } else if (def.kind === 'data' && typeof def.value === 'string') {
-        const value = decodeValue(def.value);
-        out.set(def.name, `var ${def.name} = ${toJsExpression(value)};`);
-      }
-    } catch {
-      /* skip unsupported legacy def */
-    }
-  }
-  return out;
 }
 
 const RESERVED = new Set(['state', '__kernel', '__kernel_stash']);
@@ -568,17 +405,14 @@ function rewriteDynamicImports(code: string): string {
  */
 export class Kernel {
   readonly state: Record<string, any>;
-  readonly imagePath: string;
-  private readonly workingPath: string;
-  private readonly snapshotsDir: string;
-  private readonly historyPath: string;
-  private readonly statePath: string;
+  readonly dataDir: string;
+  readonly dbPath: string;
+  private readonly db: DatabaseSync;
   private sources = new Map<string, string>();
   private snapshotHistory: SnapshotMeta[] = [];
   private currentRevision = 0;
   private currentSnapshotSource = '';
   private lastWorkingSource = '';
-  private lastHistoryIndexText = '';
   private lastStateEncoded = '';
   private baseline = new Map<string, PropertyDescriptor>();
   private warned = new Set<string>();
@@ -593,13 +427,30 @@ export class Kernel {
   private readonly npmInstalls = new Map<string, Promise<void>>();
   private readonly historyLimit = 100;
 
-  constructor(opts: { imagePath: string; state?: Record<string, any> }) {
-    this.imagePath = path.resolve(opts.imagePath);
-    const dataDir = path.dirname(this.imagePath);
-    this.workingPath = path.join(dataDir, 'app.working.ts');
-    this.snapshotsDir = path.join(dataDir, 'snapshots');
-    this.historyPath = path.join(dataDir, 'snapshots.json');
-    this.statePath = path.join(dataDir, 'runtime-state.json');
+  constructor(opts: { dir: string; state?: Record<string, any> }) {
+    this.dataDir = path.resolve(opts.dir);
+    this.dbPath = path.join(this.dataDir, 'runtime.db');
+    mkdirSync(this.dataDir, { recursive: true });
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = DELETE;
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS snapshots (
+        revision INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        definitions INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS runtime_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        at TEXT NOT NULL,
+        data TEXT NOT NULL
+      );
+    `);
     this.state = opts.state ?? {};
 
     if (!Object.prototype.hasOwnProperty.call(globalThis, '__kernel_stash')) {
@@ -788,7 +639,7 @@ export class Kernel {
   }
 
   private npmDir(spec: string): string {
-    const dir = path.join(path.dirname(this.imagePath), 'npm');
+    const dir = path.join(this.dataDir, 'npm');
     const name = 'npm-' + Buffer.from(spec).toString('base64url');
     return path.join(dir, name);
   }
@@ -853,35 +704,51 @@ export class Kernel {
     return parts.join('\n\n') + (parts.length ? '\n' : '');
   }
 
-  private writeAtomic(file: string, content: string): void {
-    mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
-    writeFileSync(tmp, content, 'utf8');
-    renameSync(tmp, file);
+  private tx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* ignore */
+      }
+      throw error;
+    }
+  }
+
+  private getMeta(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as any;
+    return row ? String(row.value) : undefined;
+  }
+
+  private setMeta(key: string, value: string): void {
+    this.db
+      .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, value);
+  }
+
+  private dbHasData(): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM snapshots) +
+           (SELECT COUNT(*) FROM runtime_state) +
+           (SELECT COUNT(*) FROM meta WHERE key IN ('working_source', 'current_revision')) AS c`,
+      )
+      .get() as any;
+    return Number(row?.c ?? 0) > 0;
   }
 
   private writeWorking(force = false): boolean {
     const source = this.renderSource();
     if (!force && source === this.lastWorkingSource) return false;
-    this.writeAtomic(this.workingPath, source);
+    this.tx(() => this.setMeta('working_source', source));
     this.lastWorkingSource = source;
     return true;
-  }
-
-  private writeHistoryIndex(): void {
-    const index: HistoryIndex = {
-      version: 1,
-      current: this.currentRevision,
-      snapshots: this.snapshotHistory,
-    };
-    const text = JSON.stringify(index, null, 2);
-    if (text === this.lastHistoryIndexText) return;
-    this.writeAtomic(this.historyPath, text + '\n');
-    this.lastHistoryIndexText = text;
-  }
-
-  private snapshotPath(meta: Pick<SnapshotMeta, 'file'>): string {
-    return path.join(this.snapshotsDir, meta.file);
   }
 
   private syncSources(parsed: ParsedDefinitionSources): void {
@@ -921,7 +788,7 @@ export class Kernel {
     }
   }
 
-  /** 兼容旧接口：同步全局变化并刷新 working（不生成历史快照）。 */
+  /** 兼容接口：同步全局变化并刷新 working（不生成历史快照）。 */
   capture(): void {
     this.syncSources({ declarations: [], assignments: [] });
     this.writeWorking();
@@ -950,7 +817,6 @@ export class Kernel {
     }
     this.sources = new Map(parsed.declarations.map((d) => [d.name, d.source]));
     for (const name of targetNames) this.removed.delete(name);
-    // 确保没有残留的已删除定义
     for (const name of [...this.removed]) {
       const desc = Object.getOwnPropertyDescriptor(globalThis, name);
       if (desc?.configurable) {
@@ -997,7 +863,7 @@ export class Kernel {
     return removed;
   }
 
-  /** 生成一个完整 TS 源码快照（快照文件是完整定义集合，不是增量）。 */
+  /** 生成一个完整 TS 源码快照（快照行保存完整源码，不是增量）。 */
   snapshot(note = '', force = false): { revision: number; at: string; created: boolean } {
     this.writeWorking();
     const source = this.renderSource();
@@ -1008,33 +874,52 @@ export class Kernel {
     const revision =
       this.snapshotHistory.reduce((max, s) => Math.max(max, s.revision), this.currentRevision) + 1;
     const at = new Date().toISOString();
-    const file = `${String(revision).padStart(4, '0')}.ts`;
-    mkdirSync(this.snapshotsDir, { recursive: true });
-    this.writeAtomic(this.snapshotPath({ file }), source);
     const meta: SnapshotMeta = {
       revision,
       at,
       note: String(note || ''),
-      file,
       definitions: this.sources.size,
     };
+    this.tx(() => {
+      this.db
+        .prepare('INSERT INTO snapshots (revision, at, note, source, definitions) VALUES (?, ?, ?, ?, ?)')
+        .run(revision, at, meta.note, source, meta.definitions);
+      this.setMeta('current_revision', String(revision));
+      this.setMeta('working_source', source);
+      this.pruneSnapshots(revision);
+    });
     this.snapshotHistory.push(meta);
+    this.snapshotHistory.sort((a, b) => a.revision - b.revision);
+    this.pruneMemorySnapshots(revision);
     this.currentRevision = revision;
     this.currentSnapshotSource = source;
-    // 只保留最近 historyLimit 个快照（当前快照必须保留）
-    while (this.snapshotHistory.length > this.historyLimit) {
-      const idx = this.snapshotHistory.findIndex((s) => s.revision !== this.currentRevision);
-      if (idx < 0) break;
-      const [dropped] = this.snapshotHistory.splice(idx, 1);
-      try {
-        unlinkSync(this.snapshotPath(dropped));
-      } catch {
-        /* ignore */
-      }
-    }
-    this.writeHistoryIndex();
-    this.writeWorking();
+    this.lastWorkingSource = source;
     return { revision, at, created: true };
+  }
+
+  private pruneSnapshots(currentRevision: number): void {
+    const rows = this.db
+      .prepare('SELECT revision FROM snapshots ORDER BY revision DESC')
+      .all() as Array<{ revision: number }>;
+    if (rows.length <= this.historyLimit) return;
+    const keep = new Set(rows.slice(0, this.historyLimit).map((r) => Number(r.revision)));
+    keep.add(currentRevision);
+    const del = this.db.prepare('DELETE FROM snapshots WHERE revision = ?');
+    for (const row of rows) {
+      const rev = Number(row.revision);
+      if (!keep.has(rev)) del.run(rev);
+    }
+  }
+
+  private pruneMemorySnapshots(currentRevision: number): void {
+    if (this.snapshotHistory.length <= this.historyLimit) return;
+    const keep = new Set(
+      this.snapshotHistory
+        .slice(-this.historyLimit)
+        .map((s) => s.revision),
+    );
+    keep.add(currentRevision);
+    this.snapshotHistory = this.snapshotHistory.filter((s) => keep.has(s.revision));
   }
 
   snapshotIfChanged(note = ''): { revision: number; at: string; created: boolean } {
@@ -1057,6 +942,13 @@ export class Kernel {
     }));
   }
 
+  snapshotSource(revision?: number): string {
+    const rev = revision == null ? this.currentRevision : Number(revision);
+    const row = this.db.prepare('SELECT source FROM snapshots WHERE revision = ?').get(rev) as any;
+    if (!row) throw new Error(`找不到应用快照 ${rev}`);
+    return String(row.source);
+  }
+
   /** 回滚到完整源码快照（缺省上一版）；只恢复定义，不改 state。 */
   async rollbackApp(revision?: number): Promise<{ from: number; to: number }> {
     const from = this.currentRevision;
@@ -1071,17 +963,20 @@ export class Kernel {
     if (!target) {
       throw new Error(revision == null ? '没有更早的应用快照可回滚' : `找不到应用快照 ${revision}`);
     }
-    const source = readFileSync(this.snapshotPath(target), 'utf8');
+    const source = this.snapshotSource(target.revision);
     await this.applySourceSnapshot(source);
+    this.tx(() => {
+      this.setMeta('current_revision', String(target!.revision));
+      this.setMeta('working_source', source);
+    });
     this.currentRevision = target.revision;
     this.currentSnapshotSource = source;
-    this.writeWorking(true);
-    this.writeHistoryIndex();
+    this.lastWorkingSource = source;
     return { from, to: target.revision };
   }
 
   hasPersistedState(): boolean {
-    return existsSync(this.historyPath) || existsSync(this.workingPath) || existsSync(this.imagePath);
+    return this.dbHasData();
   }
 
   /** 初始化种子源文件（解析顶层定义源码，写 working 并生成 baseline 快照）。 */
@@ -1095,175 +990,52 @@ export class Kernel {
     this.currentSnapshotSource = '';
     this.lastWorkingSource = '';
     this.removed.clear();
+    this.tx(() => {
+      this.db.exec('DELETE FROM snapshots; DELETE FROM runtime_state; DELETE FROM meta;');
+    });
     this.writeWorking(true);
     this.snapshot('baseline', true);
     this.saveState(true);
   }
 
-  private parseLegacyImage(raw: any): {
-    snapshots: Array<{ revision: number; at: string; note?: string; definitions: any[] }>;
-    current: number;
-    stateEncoded: string;
-    legacyState: boolean;
-  } | null {
-    if (raw?.version === 4 && raw.base && Array.isArray(raw.base.definitions) && Array.isArray(raw.revisions)) {
-      return {
-        snapshots: materializeHistory(raw).map((s) => ({ revision: s.revision, at: s.at, definitions: s.definitions })),
-        current: Number(raw.current),
-        stateEncoded: '',
-        legacyState: false,
-      };
-    }
-    if (raw?.version === 3 && raw.runtime && raw.app && Array.isArray(raw.history)) {
-      return {
-        snapshots: raw.history.map((s: any) => ({
-          revision: Number(s.revision),
-          at: String(s.at),
-          definitions: s.definitions,
-        })),
-        current: Number(raw.app.revision),
-        stateEncoded: String(raw.runtime.state || ''),
-        legacyState: true,
-      };
-    }
-    if (raw?.version === 2 && raw.runtime && raw.app && Array.isArray(raw.history)) {
-      return {
-        snapshots: raw.history.map((s: any) => ({
-          revision: Number(s.revision),
-          at: String(s.at),
-          definitions: convertLegacyDataDefs(s.definitions || []),
-        })),
-        current: Number(raw.app.revision),
-        stateEncoded: decodeLegacyState(raw.runtime.state),
-        legacyState: true,
-      };
-    }
-    if (raw?.version === 1 && Array.isArray(raw.definitions)) {
-      return {
-        snapshots: [
-          {
-            revision: 1,
-            at: String(raw.savedAt || new Date().toISOString()),
-            definitions: convertLegacyDataDefs(raw.definitions),
-          },
-        ],
-        current: 1,
-        stateEncoded: decodeLegacyState(raw.state),
-        legacyState: true,
-      };
-    }
-    return null;
+  private loadFromDb(): void {
+    const rows = this.db
+      .prepare('SELECT revision, at, note, definitions FROM snapshots ORDER BY revision ASC')
+      .all() as any[];
+    this.snapshotHistory = rows.map((r) => ({
+      revision: Number(r.revision),
+      at: String(r.at),
+      note: String(r.note ?? ''),
+      definitions: Number(r.definitions ?? 0),
+    }));
+    const currentMeta = this.getMeta('current_revision');
+    this.currentRevision = currentMeta ? Number(currentMeta) : this.snapshotHistory.at(-1)?.revision ?? 0;
+    this.lastWorkingSource = '';
   }
 
-  /** 恢复持久化应用源码和独立 runtime state；没有历史时返回 false。 */
+  /** 从 SQLite 恢复应用源码和独立 runtime state；没有数据时返回 false。 */
   async restoreImage(): Promise<boolean> {
-    if (existsSync(this.historyPath) || existsSync(this.workingPath)) {
-      let index: HistoryIndex = { version: 1, current: 0, snapshots: [] };
-      if (existsSync(this.historyPath)) {
-        index = JSON.parse(readFileSync(this.historyPath, 'utf8')) as HistoryIndex;
+    if (!this.dbHasData()) return false;
+    this.loadFromDb();
+    const workingSource =
+      this.getMeta('working_source') ??
+      (this.currentRevision ? this.snapshotSource(this.currentRevision) : '');
+    if (this.currentRevision) {
+      try {
+        this.currentSnapshotSource = this.snapshotSource(this.currentRevision);
+      } catch {
+        this.currentSnapshotSource = workingSource;
       }
-      this.snapshotHistory = Array.isArray(index.snapshots) ? index.snapshots : [];
-      this.currentRevision = Number(index.current || 0);
-      this.lastHistoryIndexText = '';
-      const currentMeta =
-        this.snapshotHistory.find((s) => s.revision === this.currentRevision) ||
-        this.snapshotHistory.sort((a, b) => b.revision - a.revision)[0];
-      if (currentMeta && existsSync(this.snapshotPath(currentMeta))) {
-        this.currentRevision = currentMeta.revision;
-        this.currentSnapshotSource = readFileSync(this.snapshotPath(currentMeta), 'utf8');
-      }
-      let workingSource = '';
-      if (existsSync(this.workingPath)) workingSource = readFileSync(this.workingPath, 'utf8');
-      else if (this.currentSnapshotSource) workingSource = this.currentSnapshotSource;
-      if (!workingSource && !this.currentSnapshotSource) {
-        // 空快照也算合法状态
-        workingSource = '';
-      }
-      if (workingSource) await this.applySourceSnapshot(workingSource);
-      else {
-        this.sources = new Map();
-        // 清空当前定义
-        await this.applySourceSnapshot('');
-      }
-      this.lastWorkingSource = '';
-      this.writeWorking(true);
-
-      let stateEncoded = encodeValue({});
-      if (existsSync(this.statePath)) {
-        try {
-          const sf = JSON.parse(readFileSync(this.statePath, 'utf8')) as StateFile;
-          stateEncoded = String(sf.state ?? stateEncoded);
-        } catch {
-          /* ignore */
-        }
-      }
-      const restoredState = decodeValue(stateEncoded) as Record<string, any>;
-      for (const key of Object.keys(this.state)) delete this.state[key];
-      if (restoredState && typeof restoredState === 'object') Object.assign(this.state, restoredState);
-      this.lastStateEncoded = stateEncoded;
-      this.writeHistoryIndex();
-      return true;
     }
-
-    if (!existsSync(this.imagePath)) return false;
-
-    // 迁移旧版单文件 image（v1/v2/v3/v4）为完整源码快照文件
-    const raw = JSON.parse(readFileSync(this.imagePath, 'utf8')) as any;
-    const legacy = this.parseLegacyImage(raw);
-    if (!legacy) throw new Error('不支持的 image 格式');
-
-    const legacyState = existsSync(this.statePath)
-      ? (() => {
-          try {
-            return String((JSON.parse(readFileSync(this.statePath, 'utf8')) as StateFile).state || '');
-          } catch {
-            return '';
-          }
-        })()
-      : '';
-    const stateEncoded = legacy.legacyState ? legacy.stateEncoded : legacyState || encodeValue({});
-
-    mkdirSync(this.snapshotsDir, { recursive: true });
-    this.snapshotHistory = [];
-    let currentSource = '';
-    for (const snap of legacy.snapshots) {
-      const sourceMap = legacyDefinitionsToSource(snap.definitions);
-      const source = [...sourceMap.values()].map((s) => s.trim()).filter(Boolean).join('\n\n') + '\n';
-      const file = `${String(snap.revision).padStart(4, '0')}.ts`;
-      this.writeAtomic(this.snapshotPath({ file }), source);
-      this.snapshotHistory.push({
-        revision: Number(snap.revision),
-        at: String(snap.at),
-        note: snap.note || 'migrated',
-        file,
-        definitions: sourceMap.size,
-      });
-      if (Number(snap.revision) === Number(legacy.current)) currentSource = source;
-    }
-    this.snapshotHistory.sort((a, b) => a.revision - b.revision);
-    if (!currentSource && this.snapshotHistory.length) {
-      const last = this.snapshotHistory[this.snapshotHistory.length - 1];
-      currentSource = readFileSync(this.snapshotPath(last), 'utf8');
-      this.currentRevision = last.revision;
-    } else {
-      this.currentRevision = Number(legacy.current);
-    }
-    this.currentSnapshotSource = currentSource;
-    this.lastHistoryIndexText = '';
-    this.writeHistoryIndex();
-    await this.applySourceSnapshot(currentSource);
+    await this.applySourceSnapshot(workingSource);
     this.lastWorkingSource = '';
     this.writeWorking(true);
+    const row = this.db.prepare('SELECT data FROM runtime_state WHERE id = 1').get() as any;
+    const stateEncoded = row ? String(row.data) : encodeValue({});
     const restoredState = decodeValue(stateEncoded) as Record<string, any>;
     for (const key of Object.keys(this.state)) delete this.state[key];
     if (restoredState && typeof restoredState === 'object') Object.assign(this.state, restoredState);
-    this.lastStateEncoded = '';
-    this.saveState(true);
-    try {
-      unlinkSync(this.imagePath);
-    } catch {
-      /* ignore */
-    }
+    this.lastStateEncoded = stateEncoded;
     return true;
   }
 
@@ -1271,8 +1043,14 @@ export class Kernel {
     try {
       const encoded = encodeValue(this.state);
       if (!force && encoded === this.lastStateEncoded) return false;
-      const payload: StateFile = { version: 1, savedAt: new Date().toISOString(), state: encoded };
-      this.writeAtomic(this.statePath, JSON.stringify(payload));
+      this.tx(() => {
+        this.db
+          .prepare(
+            `INSERT INTO runtime_state (id, at, data) VALUES (1, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET at = excluded.at, data = excluded.data`,
+          )
+          .run(new Date().toISOString(), encoded);
+      });
       this.lastStateEncoded = encoded;
       return true;
     } catch (error: any) {
@@ -1281,11 +1059,19 @@ export class Kernel {
     }
   }
 
-  /** 兼容接口：刷新 working 源码并保存 state；不生成历史快照。 */
+  /** 兼容接口：返回当前 working 源码并保存 state；不生成历史快照。 */
   save(): boolean {
     const working = this.writeWorking();
     const state = this.saveState();
     return working || state;
+  }
+
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      /* ignore */
+    }
   }
 
   startAutoSave(intervalMs = 500): void {

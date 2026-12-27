@@ -5,12 +5,13 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { decodeValue } from '../src/kernel.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const runtimeEntry = path.join(root, 'src', 'main.ts');
 const tempDir = mkdtempSync(path.join(os.tmpdir(), 'live-bridge-'));
-const imagePath = path.join(tempDir, 'image.json');
+const dataDir = tempDir;
 
 let llmCalls = 0;
 const server = createServer((req, res) => {
@@ -71,7 +72,7 @@ function spawnRuntime(): ChildHandle {
     env: {
       ...process.env,
       LIVE_IPC: '1',
-      LIVE_IMAGE: imagePath,
+      LIVE_DATA_DIR: dataDir,
       DEEPSEEK_ENDPOINT: endpoint,
       DEEPSEEK_API_KEY: 'test-key',
       DEEPSEEK_MODEL: 'mock-model',
@@ -159,20 +160,18 @@ try {
   assert.ok(Array.isArray(versions) && versions.length >= 1);
   await runtime.close();
 
-  const dir = path.dirname(imagePath);
-  assert.ok(existsSync(path.join(dir, 'app.working.ts')));
-  assert.ok(existsSync(path.join(dir, 'snapshots.json')));
-  assert.ok(existsSync(path.join(dir, 'runtime-state.json')));
-  assert.equal(existsSync(imagePath), false);
-  const index = JSON.parse(readFileSync(path.join(dir, 'snapshots.json'), 'utf8'));
-  assert.equal(index.version, 1);
-  assert.ok(index.snapshots.length >= 2, 'baseline + 回合结束快照');
-  const currentMeta = index.snapshots.find((s: any) => s.revision === index.current);
-  const snapshotText = readFileSync(path.join(dir, 'snapshots', currentMeta.file), 'utf8');
-  assert.ok(snapshotText.includes('var bridgeAnswer = 20 + 22;'));
-  assert.ok(readFileSync(path.join(dir, 'app.working.ts'), 'utf8').includes('var bridgeAnswer = 20 + 22;'));
-  const stateFile = JSON.parse(readFileSync(path.join(dir, 'runtime-state.json'), 'utf8'));
-  const state = decodeValue(stateFile.state) as any;
+  const dir = dataDir;
+  const dbPath = path.join(dir, 'runtime.db');
+  assert.ok(existsSync(dbPath));
+  const db = new DatabaseSync(dbPath);
+  const snapshots = db.prepare('SELECT revision, source FROM snapshots ORDER BY revision ASC').all() as any[];
+  assert.ok(snapshots.length >= 2, 'baseline + 回合结束快照');
+  assert.ok(String(snapshots.at(-1).source).includes('var bridgeAnswer = 20 + 22;'));
+  const working = db.prepare("SELECT value FROM meta WHERE key = 'working_source'").get() as any;
+  assert.ok(String(working.value).includes('var bridgeAnswer = 20 + 22;'));
+  const stateRow = db.prepare('SELECT data FROM runtime_state WHERE id = 1').get() as any;
+  const state = decodeValue(String(stateRow.data)) as any;
+  db.close();
   assert.equal(state.bridge, 42);
   assert.ok(Array.isArray(state.messages) && state.messages.length >= 4);
 

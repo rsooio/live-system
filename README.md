@@ -23,8 +23,8 @@ npm run app
 `npm run app` 会先把 runtime 编译到 `dist/`，再启动 Electron 窗口。
 窗口只负责聊天界面；runtime 运行在独立子进程中，通过 IPC 通信，包含持久作用域、工具和 agent 循环。
 
-- 开发模式下 image 默认在 `workspace/image.json`（与 CLI 共用）
-- 打包后的应用 image 在 Electron `userData/workspace/image.json`
+- 开发模式下数据库默认在 `workspace/runtime.db`（与 CLI 共用）
+- 打包后的应用数据库在 Electron `userData/workspace/runtime.db`
 - `npm run build` 只编译 runtime
 - `npm run test:electron` 运行 Electron 端到端冒烟测试（xvfb / 无头 Linux 可用）
 - `npm run test:all` 同时跑 runtime/bridge 与 Electron 端到端测试
@@ -41,7 +41,7 @@ export DEEPSEEK_API_KEY=sk-...
 npm run play
 ```
 
-启动后进入 REPL，直接输入任务即可。运行时数据保存在 `workspace/image.json`，重启自动恢复。
+启动后进入 REPL，直接输入任务即可。运行时数据保存在 `workspace/runtime.db`，重启自动恢复。
 `npm test` 运行 runtime + IPC bridge 冒烟测试。
 
 环境变量：
@@ -49,7 +49,7 @@ npm run play
 - `DEEPSEEK_API_KEY`：模型 API key
 - `DEEPSEEK_MODEL`：默认 `deepseek-chat`
 - `DEEPSEEK_ENDPOINT`：默认 DeepSeek completions 接口
-- `LIVE_IMAGE`：自定义数据目录里的入口路径（默认 `workspace/image.json`；实际使用其所在目录存放源码快照/state）
+- `LIVE_DATA_DIR`：自定义运行时数据目录（默认 `workspace/`，数据库为其中的 `runtime.db`）
 
 ## 模型
 
@@ -66,12 +66,14 @@ globalThis（唯一持久作用域）
 ├── tools                     ← 暴露给 LLM 的 3 个工具 schema
 └── complete / invoke / ask / main ...（agent 循环与 REPL）
 
-workspace/
-├── app.working.ts          ← 当前工作源码（每次 eval 更新；崩溃恢复用，不进入历史版本列表）
-├── snapshots/NNNN.ts       ← 完整 TypeScript 源码快照（每个版本一份完整文件）
-├── snapshots.json          ← 快照索引：current + [{ revision, at, note, file, definitions }]
-├── runtime-state.json      ← 独立编码的 runtime state，不属于应用快照
-└── npm/                    ← npm: 导入缓存
+workspace/runtime.db（SQLite）
+├── meta(key, value)        ← current_revision / working_source 等元数据
+├── snapshots(revision, at, note, source, definitions)
+│                            ← 完整 TypeScript 源码快照（每个版本一行完整源码，不是增量）
+└── runtime_state(id=1, at, data)
+                             ← 独立编码的 runtime state，不属于应用快照
+
+workspace/npm/              ← npm: 导入缓存
 ```
 
 `eval` 使用 Node inspector 的 `Runtime.evaluate({ replMode: true })` 在全局作用域执行代码：
@@ -105,38 +107,42 @@ workspace/
 agent 会通过 `eval` 定义 HTML/CSS/JS、请求处理函数、`boot()` 和必要的 import 定义，然后回复本地地址。
 点击消息里的本地地址会在 Electron 应用窗口中打开，可直接操作。应用数据放 `state`（独立于应用版本持久化），服务句柄放 `globalThis.__xxx` 临时字段，重启后 `boot()` 会自动重新建立服务并恢复 `state` 数据。
 
-工作区保留了一次深度体验的结果：`workspace/app.working.ts`、`snapshots/` 和 `runtime-state.json` 中包含打地鼠游戏、最高分 13 和历史对话；执行 `npm run app` 打开即可看到并继续使用。`npm run reset` 可恢复空白核心。
+工作区保留了一次深度体验的结果：`workspace/runtime.db` 中包含打地鼠游戏、最高分 13、完整 TS 源码快照和历史对话；执行 `npm run app` 打开即可看到并继续使用。`npm run reset` 可恢复空白核心。
 
-## 持久化：TS 源码快照 + working + 独立 state
+## 持久化：SQLite + TS 源码完整快照 + 独立 state
 
-**定义源码保留完整 TypeScript 信息。** `eval` 提交的代码会先用 TypeScript AST 提取顶层定义声明（`var` / `function`，以及顶层 `name = rhs` 赋值），直接保存原始源码切片：类型注解、泛型、注释、格式都不丢失。不再使用 `Function.prototype.toString()`。
+**存储使用 SQLite（`workspace/runtime.db`）。** 三张表职责清晰：
 
-**每次 eval 更新 working 源码，不生成历史快照。**
-- `kernel.run(code)` 执行后解析本次代码中的定义源码，更新当前定义源码表，并把完整当前源码原子写入 `workspace/app.working.ts`
-- working 是崩溃恢复用的“最新工作状态”，不属于历史版本列表
-- 只改变 `state` 的操作不触碰 working
+- `meta`：`current_revision`、`working_source` 等当前运行元数据
+- `snapshots`：`revision / at / note / source / definitions`，每一行保存**完整的 TypeScript 定义源码**（快照，不是增量 changes）
+- `runtime_state`：单行保存独立编码的 runtime `state`
 
-**历史快照是完整的 TS 源文件。**
-- 快照文件 `workspace/snapshots/NNNN.ts` 包含当前全部定义的完整 TS 声明源码（不是增量，不重放 changes）
-- `workspace/snapshots.json` 保存索引：`current`、`[{ revision, at, note, file, definitions }]`
+**定义源码保留完整 TypeScript 信息。** `eval` 提交的代码先用 TypeScript AST 提取顶层定义声明（`var` / `function`，以及顶层 `name = rhs` 赋值），保存原始源码切片：参数/返回类型、泛型、注释、格式都不丢失；不再使用 `Function.prototype.toString()`。
+
+**每次 eval 更新 working，不生成历史快照。**
+- `kernel.run(code)` 执行后解析本次代码中的定义源码，更新当前源码表，并把完整当前源码写入 SQLite `meta.working_source`
+- working 是崩溃恢复用的“最新工作状态”，不进入历史版本列表
+- 只改变 `state` 的操作不触碰 working 和 snapshots
+
+**历史快照是完整的 TS 源文件文本，由 SQLite 事务保存。**
 - 快照生成时机：
   1. `loadSeed()` 生成 baseline 快照
-  2. agent 每一轮对话结束时由 `ask` 自动调用 `snapshotIfChanged('turn: ...')`：只有定义源码相对当前快照发生变化才生成一个完整快照，避免每个中间 eval 都产生版本
-  3. agent/用户可在 `eval` 中调用 `snapshot(note?)` 手动打完整检查点（例如长任务中途）
-- 这样不需要把快照概念强加给 agent 做常规操作，又允许在需要时手动打点
+  2. agent 每一轮对话结束时由 `ask` 自动调用 `snapshotIfChanged('turn: ...')`：只有定义源码相对当前快照发生变化才生成一个新快照，避免每个中间 eval 都产生版本
+  3. agent/用户可在 `eval` 中调用 `snapshot(note?)` 手动打完整检查点
+- 快照写入与 `current_revision`/`working_source` 更新在同一 SQLite 事务中；`runtime_state` 保存也是独立事务
+- 默认保留最近 100 个快照，超出时只裁剪旧快照行，始终保留当前快照
 
 **回滚与状态分离。**
 - `appVersions()` 返回快照列表（revision = 快照号，含 at/note/current/definitions 数量）
-- `await rollbackApp(revision?)` 读取目标完整快照源文件，在当前全局作用域重新执行并移除不在目标快照中的定义；缺省回滚到上一快照；回滚本身不创建新快照
-- 回滚只恢复应用定义源码，**不修改 `state`**；`runtime-state.json` 独立保存 `state`，state 变化只写该文件
-- 重启时优先加载 `app.working.ts`（崩溃恢复最新状态），同时加载快照索引与 `runtime-state.json`；回滚/手动快照使用快照源文件
+- `await rollbackApp(revision?)` 从 `snapshots` 表读取目标完整源码快照，在当前全局作用域重新执行并移除不在目标快照中的定义；缺省回滚到上一快照；回滚本身不创建新快照
+- 回滚只恢复应用定义源码，**不修改 `state`**；`runtime_state` 表独立保存 `state`
+- 重启时从 `runtime.db` 加载 `meta.working_source`（崩溃恢复最新状态）、快照列表与 `runtime_state`；回滚/手动快照使用 `snapshots` 表源码
+- `state` 每 500ms 自动保存到 `runtime_state`，不写 working/快照
 - 被回滚移除的定义会从定义列表、源码视图和 working 中消失；由于顶层 `var/function` 全局属性不可配置，运行时把值置为 `undefined` 并作为墓碑屏蔽
-- 每 500ms 轮询一次只保存 `state` 到 `runtime-state.json`，不写 working/快照
-- 兼容迁移旧版单文件 `image.json`（v1/v2/v3/v4）：首次加载时把每个旧版本完整定义转换成完整 TS 快照文件，写入新的 working/snapshots/index/state 布局，然后删除旧 manifest
 
 **为什么不用增量 changes / Function.toString：**
-- 增量重放会让每个版本都依赖前序快照链，损坏一个中间版本就无法恢复；完整快照文件独立可读、可单独复制/回滚/用 git 查看
-- `Function.prototype.toString()` 只能拿到擦除类型后的 JS 源码，丢失 TypeScript 类型注解、泛型和注释；TypeScript AST 提取原始声明能保留这些信息
+- 快照行独立可读、可单独回滚；不依赖前序增量链，单个历史损坏不影响其他版本
+- TypeScript AST 提取原始声明能保留类型注解、泛型和注释；`Function.prototype.toString()` 会丢失这些信息
 
 系统会保护启动时已有的 Node/JS 标准全局（`process`、`fetch`、`console`、`Object` 等）和保留名 `state`、`__kernel`，禁止被重定义。
 
@@ -151,13 +157,12 @@ agent 会通过 `eval` 定义 HTML/CSS/JS、请求处理函数、`boot()` 和必
 - 没有源码的全局定义（例如用 `Object.defineProperty` 动态创建，或未通过顶层声明的修改）会给出警告，不会进入源码快照
 - 顶层赋值语句会转换成 `var name = rhs;` 保存；保留变量已有的类型注解；函数外部闭包状态不会保留
 - 自定义 JSON 编解码器用于 `state`，支持常见数据结构；函数/Promise/native 对象无法保存会报错
-- 旧版 v1/v2 image 迁移时会用 v8 反序列化旧数据；新版持久化不再依赖 v8 序列化
 
 ## 目录
 
 | 路径 | 说明 |
 |---|---|
-| `src/kernel.ts` | 宿主内核：inspector `replMode` 全局执行、TS AST 源码捕获、working/完整快照文件、独立 state、基线保护、动态 import 改写 |
+| `src/kernel.ts` | 宿主内核：inspector `replMode` 全局执行、TS AST 源码捕获、SQLite 完整源码快照/working/独立 state、基线保护、动态 import 改写 |
 | `src/main.ts` | runtime 入口：加载/恢复 image，启动自动保存，调用运行时的 `main()` 或 `bridgeMain()` |
 | `seed/core.js` | 运行时内的核心定义：`eval/search/read` 工具、LLM 调用、agent 循环、REPL、IPC bridge |
 | `electron/` | Electron 主进程、preload、聊天界面（HTML/CSS/JS）；主进程管理 runtime 子进程与 IPC |
@@ -165,8 +170,5 @@ agent 会通过 `eval` 定义 HTML/CSS/JS、请求处理函数、`boot()` 和必
 | `test/smoke.ts` | runtime 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、应用回滚、自动保存、跨进程恢复 |
 | `test/bridge.ts` | runtime IPC bridge 测试：mock LLM、工具事件、持久化、重启恢复 |
 | `test/electron-smoke.mjs` / `electron-hook.cjs` | Electron 端到端测试：启动窗口、发送消息、工具卡、截图、历史恢复 |
-| `workspace/app.working.ts` | 当前工作 TS 源码（每次 eval 自动更新，崩溃恢复用），已忽略 |
-| `workspace/snapshots/NNNN.ts` | 完整 TS 源码快照文件（每个历史版本一份完整源码），已忽略 |
-| `workspace/snapshots.json` | 快照索引（current + revision/at/note/file/definitions），已忽略 |
-| `workspace/runtime-state.json` | 运行时状态文件（独立编码的 state），已忽略 |
+| `workspace/runtime.db` | SQLite 持久化：`meta` + `snapshots`（完整 TS 源码快照）+ `runtime_state`，已忽略 |
 | `workspace/npm/` | `npm:` 导入的自动安装缓存，按包/版本隔离，已忽略 |

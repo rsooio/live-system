@@ -28,11 +28,11 @@ const pending = new Map();
 const readyWaiters = [];
 const appWindows = new Map();
 
-const defaultImagePath = app.isPackaged
-  ? path.join(app.getPath('userData'), 'workspace', 'image.json')
-  : path.join(__dirname, '..', 'workspace', 'image.json');
-const imagePath = path.resolve(process.env.LIVE_IMAGE || defaultImagePath);
-const workspaceDir = path.dirname(imagePath);
+const defaultDataDir = app.isPackaged
+  ? path.join(app.getPath('userData'), 'workspace')
+  : path.join(__dirname, '..', 'workspace');
+const dataDir = path.resolve(process.env.LIVE_DATA_DIR || defaultDataDir);
+const workspaceDir = dataDir;
 const runtimeEntry = app.isPackaged
   ? path.join(process.resourcesPath, 'runtime', 'dist', 'main.mjs')
   : path.join(__dirname, '..', 'dist', 'main.mjs');
@@ -114,7 +114,7 @@ function startRuntime() {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       LIVE_IPC: '1',
-      LIVE_IMAGE: imagePath,
+      LIVE_DATA_DIR: dataDir,
       NODE_NO_WARNINGS: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -243,7 +243,7 @@ function createWindow() {
   win.webContents.once('did-finish-load', () => {
     if (process.env.LIVE_ELECTRON_TEST_HOOK) {
       const hook = require(path.resolve(process.env.LIVE_ELECTRON_TEST_HOOK));
-      Promise.resolve(hook({ app, win, imagePath, runtimeEntry })).catch((error) => {
+      Promise.resolve(hook({ app, win, dataDir, runtimeEntry })).catch((error) => {
         console.error('[electron] test hook failed:', error);
         app.exit(1);
       });
@@ -286,7 +286,8 @@ ipcMain.handle('app:openExternal', (_event, url) => {
 
 ipcMain.handle('runtime:status', () => ({
   ready: runtimeReady,
-  imagePath,
+  dataDir,
+  dbPath: path.join(dataDir, 'runtime.db'),
 }));
 
 app.on('second-instance', () => {

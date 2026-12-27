@@ -3,20 +3,23 @@ import { fileURLToPath } from 'node:url';
 import { Kernel } from './kernel.ts';
 
 const seedFile = fileURLToPath(new URL('../seed/core.js', import.meta.url));
-const imagePath = process.env.LIVE_IMAGE || path.join(process.cwd(), 'workspace', 'image.json');
+const dataDir = process.env.LIVE_DATA_DIR || path.join(process.cwd(), 'workspace');
 
-const kernel = new Kernel({ imagePath });
+const kernel = new Kernel({ dir: dataDir });
 
 const restored = await kernel.restoreImage();
 if (restored) {
-  console.log(`[runtime] restored ${path.dirname(imagePath)}`);
+  console.log(`[runtime] restored ${dataDir}`);
 } else {
   await kernel.loadSeed(seedFile);
-  console.log(`[runtime] seed loaded -> ${path.dirname(imagePath)}`);
+  console.log(`[runtime] seed loaded -> ${dataDir}`);
 }
 
 kernel.startAutoSave();
-process.on('exit', () => kernel.save());
+process.on('exit', () => {
+  kernel.save();
+  kernel.close();
+});
 process.on('SIGINT', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));
 

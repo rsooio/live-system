@@ -5,11 +5,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { decodeValue } from '../src/kernel.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tempDir = mkdtempSync(path.join(os.tmpdir(), 'live-electron-'));
-const imagePath = path.join(tempDir, 'image.json');
+const dataDir = tempDir;
 const hookPath = path.join(root, 'test', 'electron-hook.cjs');
 
 let llmCalls = 0;
@@ -73,7 +74,7 @@ async function runElectron(phase) {
       cwd: root,
       env: {
         ...process.env,
-        LIVE_IMAGE: imagePath,
+        LIVE_DATA_DIR: dataDir,
         LIVE_ELECTRON_TEST_HOOK: hookPath,
         LIVE_SMOKE_PHASE: phase,
         LIVE_SMOKE_RESULT: resultPath,
@@ -101,19 +102,17 @@ try {
   const p1 = await runElectron('1');
   assert.equal(llmCalls, 2);
 
-  const dir = path.dirname(imagePath);
-  assert.ok(existsSync(path.join(dir, 'app.working.ts')));
-  assert.ok(existsSync(path.join(dir, 'snapshots.json')));
-  assert.ok(existsSync(path.join(dir, 'runtime-state.json')));
-  assert.equal(existsSync(imagePath), false);
-  const index = JSON.parse(readFileSync(path.join(dir, 'snapshots.json'), 'utf8'));
-  assert.ok(index.snapshots.length >= 2);
-  const currentMeta = index.snapshots.find((s) => s.revision === index.current);
-  const snapshotText = readFileSync(path.join(dir, 'snapshots', currentMeta.file), 'utf8');
-  assert.ok(snapshotText.includes('var electronAnswer = 6 * 7;'));
-  const stateFile = JSON.parse(readFileSync(path.join(dir, 'runtime-state.json'), 'utf8'));
-  const state = decodeValue(stateFile.state);
+  const dir = dataDir;
+  const dbPath = path.join(dir, 'runtime.db');
+  assert.ok(existsSync(dbPath));
+  const db = new DatabaseSync(dbPath);
+  const snapshots = db.prepare('SELECT revision, source FROM snapshots ORDER BY revision ASC').all();
+  assert.ok(snapshots.length >= 2);
+  assert.ok(String(snapshots.at(-1).source).includes('var electronAnswer = 6 * 7;'));
+  const stateRow = db.prepare('SELECT data FROM runtime_state WHERE id = 1').get();
+  const state = decodeValue(String(stateRow.data));
   assert.equal(state.electron, 42);
+  db.close();
   assert.ok(Array.isArray(state.messages) && state.messages.length >= 4);
 
   const p2 = await runElectron('2');
