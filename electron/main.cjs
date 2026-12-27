@@ -39,6 +39,25 @@ function debug(...args) {
   if (process.env.LIVE_DEBUG === '1') console.error('[electron-main]', ...args);
 }
 
+function loadApiKey() {
+  if (process.env.DEEPSEEK_API_KEY) return;
+  const candidates = [
+    path.join(path.dirname(app.getPath('exe')), 'api-key.txt'),
+    path.join(app.getPath('userData'), 'api-key.txt'),
+  ];
+  for (const file of candidates) {
+    try {
+      const key = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim();
+      if (key) {
+        process.env.DEEPSEEK_API_KEY = key;
+        return;
+      }
+    } catch {
+      /* try next */
+    }
+  }
+}
+
 function isLocalAppUrl(url) {
   return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(url || ''));
 }
@@ -195,6 +214,7 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
+  loadApiKey();
   createWindow();
   startRuntime();
   app.on('activate', () => {

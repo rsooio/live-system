@@ -184,6 +184,13 @@ var counterApp = defineApp({
 3. **做一个 TODO 应用**：请做一个实际可用的 TODO 应用：可以添加待办、勾选完成和删除待办，刷新页面后数据仍然保留。界面使用浅色简洁风格，并在应用顶栏放一个返回 Agent 对话的入口。
 4. **做一个扫雷游戏**：请做一个可以直接在浏览器里玩的扫雷游戏：包含棋盘、地雷、旗子、剩余雷数和重新开始按钮，第一次点击不会踩雷，胜利或失败都有清楚提示。界面简洁美观，并在顶栏放一个返回 Agent 对话的入口。
 
+## Windows 打包
+
+- 产物：`release/live-runtime-win32-x64.zip`（便携版，解压后运行 `live-runtime.exe`）
+- 打包后的运行时依赖在 `resources/runtime/node_modules`，`resources/runtime/seed` 和 `dist` 一并带入
+- API Key：启动时依次读取环境变量 `DEEPSEEK_API_KEY`、exe 同目录的 `api-key.txt`、用户数据目录的 `api-key.txt`
+- 界面服务只监听 `127.0.0.1:43123`，首次启动自动创建 `%APPDATA%/live-runtime/workspace/runtime.db`
+
 ## 当前工作区与存档
 
 - 旧版打地鼠应用数据库：`archive/runtime-whack-a-mole-2026-12-27.db`

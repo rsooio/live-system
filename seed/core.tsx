@@ -10,9 +10,11 @@ var liveJsxRenderer = await import('hono/jsx/dom/server');
 var liveUnoCore = await import('@unocss/core');
 var liveUnoWind = await import('@unocss/preset-wind3');
 var liveUnoIcons = await import('@unocss/preset-icons');
-var lucideIcons = (await import('@iconify-json/lucide/icons.json', { with: { type: 'json' } })).default;
 var liveFs = await import('node:fs');
 var livePath = await import('node:path');
+var lucideIconsPath = __kernel.resolveModulePath('@iconify-json/lucide/icons.json');
+var lucideIcons = (await import('@iconify-json/lucide/icons.json', { with: { type: 'json' } })).default;
+var iconResolveRoot = livePath.resolve(livePath.dirname(lucideIconsPath), '..', '..', '..');
 
 // kernel 的通用 TSX 转换会输出对 jsx / Fragment 的调用；工厂函数由运行时在这里注入。
 var jsx = liveJsxServer.jsx;
@@ -39,7 +41,7 @@ var LIVE_BASE_CSS =
 var unoGenerator = await liveUnoCore.createGenerator({
   presets: [
     liveUnoWind.presetWind3(),
-    liveUnoIcons.presetIcons({ collections: { lucide: lucideIcons } }),
+    liveUnoIcons.presetIcons({ collections: { lucide: lucideIcons }, collectionsNodeResolvePath: iconResolveRoot }),
   ],
   preflights: [{ getCSS: () => LIVE_BASE_CSS }],
 });
