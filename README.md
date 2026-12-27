@@ -54,6 +54,7 @@ workspace/image.json
 - 最后一个表达式的值作为结果返回，Promise 会被自动 await
 - 支持 TS 类型擦除
 - 动态 `import("node:...")` / `import("pkg")` 可用（内核改写到 `__kernel.importModule`）
+- `import("npm:包名@x.x.x")` 会自动安装到 image 同目录的 `npm/` 缓存并按版本隔离，再导入；`var pkg = await import("npm:...")` 这类模块 namespace 定义会作为 `kind: "import"` 记录，重启时自动恢复（必要时重新安装）
 - 没有顶层 `return`
 - 持久顶层定义使用 `var` / `function`；顶层 `let` / `const` 在当前会话的 global lexical 中可用且可重声明，但不进入 `globalThis`，不会写入 image
 - 需要 Node 内置模块也可同步使用 `process.getBuiltinModule("node:...")`
@@ -100,3 +101,4 @@ workspace/image.json
 | `seed/core.js` | 运行时内的核心定义：`eval/search/read` 工具、LLM 调用、agent 循环、REPL |
 | `test/smoke.ts` | 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、自动保存、跨进程恢复 |
 | `workspace/image.json` | 自动生成的运行时 image，已忽略 |
+| `workspace/npm/` | `npm:` 导入的自动安装缓存，按包/版本隔离，已忽略 |

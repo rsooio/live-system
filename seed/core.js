@@ -156,7 +156,7 @@ function getSystemPrompt() {
 
 运行时约定：
 - 所有持久定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。
-- eval 原生支持顶层 await；可以用 await 表达式或 await import("node:...")（运行时会处理动态 import）。没有顶层 return；最后一个表达式的值作为结果返回，Promise 会自动 await。需要 Node 内置模块也可同步用 process.getBuiltinModule("node:...")。
+- eval 原生支持顶层 await；可以用 await 表达式或 await import("node:...")/import("npm:包名@版本")（运行时会处理动态 import；npm: 会按版本自动安装并缓存）。没有顶层 return；最后一个表达式的值作为结果返回，Promise 会自动 await。需要 Node 内置模块也可同步用 process.getBuiltinModule("node:...")。
 - 持久定义使用顶层 var / function；顶层 let/const 可在当前会话使用和重声明，但不进入 globalThis，也不会写入 image。不要写 import/export 声明。
 - 不要把模块对象、native/bound 函数、闭包隐藏状态作为全局定义；可持久数据放 state，函数保持对外部全局名/state 的引用。
 - 代码（全局函数源码和可序列化全局数据）与 state 由系统自动捕获并保存到 image，重启后自动恢复；不要尝试手动保存文件。

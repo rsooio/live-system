@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -18,7 +20,14 @@ interface DataDef {
   value: string;
 }
 
-type Def = FunctionDef | DataDef;
+interface ImportDef {
+  name: string;
+  kind: 'import';
+  specifier: string;
+  attributes?: Record<string, string>;
+}
+
+type Def = FunctionDef | DataDef | ImportDef;
 
 interface Image {
   version: 1;
@@ -83,6 +92,48 @@ function skipTemplate(s: string, i: number): number {
     else j++;
   }
   return j;
+}
+
+interface NpmSpecifier {
+  pkg: string;
+  version: string;
+  subpath: string;
+  installSpec: string;
+  bare: string;
+}
+
+function parseNpmSpecifier(specifier: string): NpmSpecifier {
+  const raw = specifier.slice('npm:'.length);
+  if (!raw) throw new Error('无效的 npm: 导入: ' + specifier);
+  let nameEnd: number;
+  if (raw.startsWith('@')) {
+    const first = raw.indexOf('/');
+    if (first < 0) throw new Error('无效的 scoped package: ' + specifier);
+    const second = raw.indexOf('/', first + 1);
+    nameEnd = second < 0 ? raw.length : second;
+  } else {
+    const slash = raw.indexOf('/');
+    nameEnd = slash < 0 ? raw.length : slash;
+  }
+  const namePart = raw.slice(0, nameEnd);
+  const subpath = raw.slice(nameEnd);
+  let pkg = namePart;
+  let version = '';
+  const at = pkg.startsWith('@')
+    ? pkg.indexOf('@', pkg.indexOf('/') + 1)
+    : pkg.indexOf('@');
+  if (at > 0) {
+    version = pkg.slice(at + 1);
+    pkg = pkg.slice(0, at);
+  }
+  if (!pkg) throw new Error('无效的 npm: 导入: ' + specifier);
+  return {
+    pkg,
+    version,
+    subpath,
+    installSpec: version ? `${pkg}@${version}` : pkg,
+    bare: pkg + subpath,
+  };
 }
 
 /**
@@ -178,6 +229,8 @@ export class Kernel {
   private readonly objectGroup = `live-runtime-${Math.random().toString(36).slice(2)}`;
   private readonly stashGroup = `live-runtime-stash-${Math.random().toString(36).slice(2)}`;
   private readonly requireFromCwd = createRequire(path.join(process.cwd(), '__live_runtime__.cjs'));
+  private readonly npmInstalls = new Map<string, Promise<void>>();
+  private readonly moduleOrigins = new WeakMap<object, { specifier: string; attributes?: Record<string, string> }>();
 
   constructor(opts: { imagePath: string; state?: Record<string, any> }) {
     this.imagePath = path.resolve(opts.imagePath);
@@ -344,6 +397,13 @@ export class Kernel {
   /** 运行时动态 import 的解析入口（由代码里的 import(...) 改写而来）。 */
   async importModule(specifier: string, attributes?: Record<string, string>): Promise<any> {
     let target = String(specifier);
+    if (target.startsWith('npm:')) {
+      const ns = await this.importNpm(target, attributes);
+      if (ns && (typeof ns === 'object' || typeof ns === 'function')) {
+        this.moduleOrigins.set(ns, { specifier: target, attributes });
+      }
+      return ns;
+    }
     if (!target.startsWith('node:') && !target.startsWith('file:') && !target.startsWith('data:')) {
       try {
         target = this.requireFromCwd.resolve(target);
@@ -355,7 +415,72 @@ export class Kernel {
       target = pathToFileURL(target).href;
     }
     const opts = attributes && Object.keys(attributes).length ? { with: attributes } : undefined;
-    return await import(target, opts as any);
+    const ns = await import(target, opts as any);
+    if (ns && (typeof ns === 'object' || typeof ns === 'function')) {
+      this.moduleOrigins.set(ns, { specifier: String(specifier), attributes });
+    }
+    return ns;
+  }
+
+  private npmDir(spec: string): string {
+    const dir = path.join(path.dirname(this.imagePath), 'npm');
+    const name = 'npm-' + Buffer.from(spec).toString('base64url');
+    return path.join(dir, name);
+  }
+
+  private ensureNpmPackage(pkgDir: string, pkgName: string, version: string, installSpec: string): Promise<void> {
+    const prev = this.npmInstalls.get(pkgDir) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      const pkgJson = path.join(pkgDir, 'node_modules', ...pkgName.split('/'), 'package.json');
+      let installedVersion = '';
+      if (existsSync(pkgJson)) {
+        try {
+          installedVersion = String(JSON.parse(readFileSync(pkgJson, 'utf8')).version ?? '');
+        } catch {
+          /* ignore */
+        }
+      }
+      if (existsSync(pkgJson) && (!version || installedVersion === version)) return;
+      mkdirSync(pkgDir, { recursive: true });
+      const manifest = path.join(pkgDir, 'package.json');
+      if (!existsSync(manifest)) {
+        writeFileSync(manifest, JSON.stringify({ name: 'live-runtime-npm', private: true }, null, 2) + '\n');
+      }
+      console.error(`[kernel] npm install ${installSpec}`);
+      const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+      await promisify(execFile)(
+        npm,
+        [
+          'install',
+          '--prefix',
+          pkgDir,
+          '--no-save',
+          '--no-package-lock',
+          '--ignore-scripts',
+          '--no-audit',
+          '--no-fund',
+          installSpec,
+        ],
+        { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
+      );
+    });
+    this.npmInstalls.set(
+      pkgDir,
+      next.catch(() => {}),
+    );
+    return next;
+  }
+
+  private async importNpm(specifier: string, attributes?: Record<string, string>): Promise<any> {
+    const parsed = parseNpmSpecifier(specifier);
+    const pkgDir = this.npmDir(parsed.installSpec);
+    await this.ensureNpmPackage(pkgDir, parsed.pkg, parsed.version, parsed.installSpec);
+    const shimName = 'entry-' + Buffer.from(parsed.bare).toString('base64url').slice(0, 32) + '.mjs';
+    const shim = path.join(pkgDir, shimName);
+    const source = `export * as pkg from ${JSON.stringify(parsed.bare)};\n`;
+    if (!existsSync(shim) || readFileSync(shim, 'utf8') !== source) writeFileSync(shim, source);
+    const mod = await import(pathToFileURL(shim).href);
+    return mod.pkg;
   }
 
   /** 从定义源重新执行时初始化种子脚本。 */
@@ -385,6 +510,14 @@ export class Kernel {
           save: false,
           protect: false,
           timeout: 5_000,
+        });
+      } else if (def.kind === 'import') {
+        const value = await this.importModule(def.specifier, def.attributes);
+        Object.defineProperty(globalThis, def.name, {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
         });
       } else {
         const value = v8.deserialize(Buffer.from(def.value, 'base64'));
@@ -421,6 +554,14 @@ export class Kernel {
             continue;
           }
           this.definitions.set(name, { name, kind: 'function', source });
+        } else if (value && (typeof value === 'object' || typeof value === 'function') && this.moduleOrigins.has(value)) {
+          const origin = this.moduleOrigins.get(value)!;
+          this.definitions.set(name, {
+            name,
+            kind: 'import',
+            specifier: origin.specifier,
+            ...(origin.attributes && Object.keys(origin.attributes).length ? { attributes: origin.attributes } : {}),
+          });
         } else {
           const buf = v8.serialize(value);
           this.definitions.set(name, { name, kind: 'data', value: buf.toString('base64') });
@@ -441,6 +582,9 @@ export class Kernel {
     for (const def of this.definitions.values()) {
       if (def.kind === 'function') {
         parts.push(def.source);
+      } else if (def.kind === 'import') {
+        const attrs = def.attributes ? ', ' + JSON.stringify(def.attributes) : '';
+        parts.push(`var ${def.name} = await import(${JSON.stringify(def.specifier)}${attrs});`);
       } else {
         let display = '<data>';
         try {
@@ -455,7 +599,7 @@ export class Kernel {
     return parts.join('\n\n') + (parts.length ? '\n' : '');
   }
 
-  definitionsList(): Array<{ name: string; kind: 'function' | 'data' }> {
+  definitionsList(): Array<{ name: string; kind: 'function' | 'data' | 'import' }> {
     this.capture();
     return [...this.definitions.values()].map((d) => ({ name: d.name, kind: d.kind }));
   }
