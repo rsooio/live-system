@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('live', {
   history: () => ipcRenderer.invoke('chat:history'),
   versions: () => ipcRenderer.invoke('app:versions'),
   rollback: (revision) => ipcRenderer.invoke('app:rollback', revision),
+  openApp: (url) => ipcRenderer.invoke('app:open', url),
+  openUrl: (url) => ipcRenderer.invoke('app:openExternal', url),
   status: () => ipcRenderer.invoke('runtime:status'),
   onEvent: (callback) => {
     const listener = (_event, payload) => callback(payload);

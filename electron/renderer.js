@@ -26,10 +26,59 @@ function appendElement(el) {
   return el;
 }
 
+function isLocalAppUrl(url) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(url);
+}
+
+function appendInline(parent, text) {
+  const tokenRe = /(\*\*[^\n]+?\*\*|`[^`\n]+`|https?:\/\/[^\s<>"'`]+)/;
+  let rest = String(text ?? '');
+  while (rest.length) {
+    const m = tokenRe.exec(rest);
+    if (!m) {
+      parent.appendChild(document.createTextNode(rest));
+      break;
+    }
+    if (m.index > 0) parent.appendChild(document.createTextNode(rest.slice(0, m.index)));
+    const raw = m[0];
+    if (raw.startsWith('**') && raw.endsWith('**') && raw.length > 4) {
+      const strong = document.createElement('strong');
+      appendInline(strong, raw.slice(2, -2));
+      parent.appendChild(strong);
+    } else if (raw.startsWith('`') && raw.endsWith('`')) {
+      const code = document.createElement('code');
+      code.textContent = raw.slice(1, -1);
+      parent.appendChild(code);
+    } else {
+      const linkUrl = raw.replace(/[)\].,;!?*_`]+$/, '');
+      const trailing = raw.slice(linkUrl.length);
+      if (linkUrl) {
+        const a = document.createElement('a');
+        a.href = '#';
+        a.textContent = linkUrl;
+        a.title = isLocalAppUrl(linkUrl) ? '在应用窗口中打开' : '在浏览器中打开';
+        a.addEventListener('click', (event) => {
+          event.preventDefault();
+          if (isLocalAppUrl(linkUrl)) window.live.openApp(linkUrl);
+          else window.live.openUrl(linkUrl);
+        });
+        parent.appendChild(a);
+      }
+      if (trailing) parent.appendChild(document.createTextNode(trailing));
+    }
+    rest = rest.slice(m.index + raw.length);
+  }
+}
+
+function setRichText(el, text) {
+  el.textContent = '';
+  appendInline(el, text);
+}
+
 function addBubble(role, text) {
   const div = document.createElement('div');
   div.className = `msg ${role}`;
-  div.textContent = text;
+  setRichText(div, String(text ?? ''));
   return appendElement(div);
 }
 
@@ -123,8 +172,10 @@ function appendAssistantText(text) {
   if (!turn.assistantEl) {
     turn.assistantEl = addBubble('assistant', '');
   }
-  const prev = turn.assistantEl.textContent;
-  turn.assistantEl.textContent = prev ? prev + '\n\n' + text : text;
+  const prev = turn.assistantEl.dataset.raw || '';
+  const next = prev ? prev + '\n\n' + text : text;
+  turn.assistantEl.dataset.raw = next;
+  setRichText(turn.assistantEl, next);
   scrollToBottom();
 }
 
@@ -170,10 +221,13 @@ async function sendMessage() {
         if (!turn.errorShown) addBubble('error', finalText.replace(/^Error:\s*/, ''));
       } else if (!turn.assistantEl) {
         appendAssistantText(finalText);
-      } else if (!turn.assistantEl.textContent.includes(finalText)) {
-        // 多数情况 assistant 事件已包含最终文本；仅在没有记录时补一次
-        turn.assistantEl.textContent = finalText;
-        scrollToBottom();
+      } else {
+        const raw = turn.assistantEl.dataset.raw || '';
+        if (!raw.includes(finalText)) {
+          turn.assistantEl.dataset.raw = finalText;
+          setRichText(turn.assistantEl, finalText);
+          scrollToBottom();
+        }
       }
     }
   } catch (error) {

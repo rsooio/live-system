@@ -60,6 +60,8 @@ if (!phase) {
   assert.equal(await kernel.run('(await import("node:path")).join("a", "b")'), 'a/b');
   assert.equal(await kernel.run('var pathNs = await import("node:path"); pathNs.join("x", "y")'), 'x/y');
   assert.equal(kernel.definitionsList().find((d) => d.name === 'pathNs')?.kind, 'import');
+  assert.equal(await kernel.run('var httpMod = process.getBuiltinModule("node:http"); typeof httpMod.createServer'), 'function');
+  assert.equal(kernel.definitionsList().find((d) => d.name === 'httpMod')?.kind, 'import');
   assert.equal(await kernel.run('let tempLexical = await Promise.resolve(3); tempLexical'), 3);
 
   assert.equal(await kernel.run('var mul = (a, b) => a * b; mul(6, 7)'), 42);
@@ -133,6 +135,7 @@ if (!phase) {
   assert.equal(globalThis.ax, 5);
   assert.equal(globalThis.ay, 7);
   assert.equal(globalThis.pathNs.join('p', 'q'), 'p/q');
+  assert.equal(typeof globalThis.httpMod.createServer, 'function');
   assert.equal(globalThis.state.answer, 42);
   assert.equal(globalThis.state.autoSaved, 'yes');
   assert.equal(globalThis.state.keepAcrossRollback, 'yes');

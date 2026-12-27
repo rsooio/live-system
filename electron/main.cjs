@@ -26,6 +26,7 @@ let restartCount = 0;
 let nextId = 1;
 const pending = new Map();
 const readyWaiters = [];
+const appWindows = new Map();
 
 const defaultImagePath = app.isPackaged
   ? path.join(app.getPath('userData'), 'workspace', 'image.json')
@@ -172,6 +173,48 @@ function startRuntime() {
   });
 }
 
+function isLocalAppUrl(url) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(url || ''));
+}
+
+function openAppWindow(url) {
+  const target = String(url || '');
+  if (!isLocalAppUrl(target)) return false;
+  const existing = appWindows.get(target);
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) existing.restore();
+    existing.show();
+    existing.focus();
+    return true;
+  }
+  const win = new BrowserWindow({
+    width: 960,
+    height: 720,
+    minWidth: 480,
+    minHeight: 360,
+    title: 'live app',
+    backgroundColor: '#0f1115',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  appWindows.set(target, win);
+  win.on('closed', () => {
+    if (appWindows.get(target) === win) appWindows.delete(target);
+  });
+  win.webContents.setWindowOpenHandler(({ url: nextUrl }) => {
+    if (/^https?:\/\//i.test(nextUrl)) shell.openExternal(nextUrl);
+    return { action: 'deny' };
+  });
+  win.loadURL(target).catch((error) => {
+    console.error('[electron] 加载应用失败:', error.message);
+  });
+  win.show();
+  return true;
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1060,
@@ -193,6 +236,9 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith('file://')) event.preventDefault();
   });
   win.webContents.once('did-finish-load', () => {
     if (process.env.LIVE_ELECTRON_TEST_HOOK) {
@@ -229,6 +275,13 @@ ipcMain.handle('app:versions', async () => {
 ipcMain.handle('app:rollback', async (_event, revision) => {
   await waitReady();
   return await request({ type: 'rollback', revision });
+});
+
+ipcMain.handle('app:open', (_event, url) => openAppWindow(url));
+ipcMain.handle('app:openExternal', (_event, url) => {
+  const target = String(url || '');
+  if (/^https?:\/\//i.test(target)) shell.openExternal(target);
+  return true;
 });
 
 ipcMain.handle('runtime:status', () => ({

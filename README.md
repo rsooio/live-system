@@ -27,8 +27,12 @@ npm run app
 - 打包后的应用 image 在 Electron `userData/workspace/image.json`
 - `npm run build` 只编译 runtime
 - `npm run test:electron` 运行 Electron 端到端冒烟测试（xvfb / 无头 Linux 可用）
+- `npm run test:all` 同时跑 runtime/bridge 与 Electron 端到端测试
 - `npm run reset` 删除 `workspace/`
 - 新会话、工具调用卡片、历史恢复、应用自动持久化都在 UI 中直接可见
+- 聊天消息中的 `http://127.0.0.1:...` / `http://localhost:...` 链接点击后会在独立的 Electron 应用窗口中打开，可直接操作 agent 创建的游戏/小应用
+- 运行时支持 `async function boot()`：每次启动/恢复后自动执行，用于重新启动 agent 创建的本地 HTTP 服务
+- `globalThis.__xxx` 双下划线字段是进程内临时句柄区域，不进入定义列表和 image；`removeDefs([...])` 可清理临时定义
 
 ### 命令行 REPL
 
@@ -89,6 +93,17 @@ workspace/image.json（version 3）
 | `read(start_line?, end_line?)` | 读取源码视图行片段 |
 
 没有 `define`：在 `eval` 中直接写顶层 `var` / `function` 即可更新定义，系统自动持久化。
+
+## 用户自定义应用与游戏
+
+在聊天里可以直接要求 agent 创建完整可交互应用，例如：
+
+> 实现一个本地可玩的打地鼠小游戏，通过 node:http 提供页面，定义 boot() 自动启动服务。
+
+agent 会通过 `eval` 定义 HTML/CSS/JS、请求处理函数、`boot()` 和必要的 import 定义，然后回复本地地址。
+点击消息里的本地地址会在 Electron 应用窗口中打开，可直接操作。应用数据放 `state`（独立于应用版本持久化），服务句柄放 `globalThis.__xxx` 临时字段，重启后 `boot()` 会自动重新建立服务并恢复 `state` 数据。
+
+工作区保留了一次深度体验的结果：`workspace/image.json` 中包含打地鼠游戏、最高分和历史对话；执行 `npm run app` 打开即可看到并继续使用。`npm run reset` 可恢复空白核心。
 
 ## 自动保存、应用版本与回滚
 

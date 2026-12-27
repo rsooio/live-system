@@ -394,6 +394,24 @@ export class Kernel {
     this.imagePath = path.resolve(opts.imagePath);
     this.state = opts.state ?? {};
 
+    // 记录 process.getBuiltinModule 返回的内置模块，便于按 import 定义持久化
+    if (typeof process.getBuiltinModule === 'function') {
+      const kernel = this;
+      const original = process.getBuiltinModule.bind(process);
+      const patched = function (id: string, ...args: any[]) {
+        const mod = (original as any)(id, ...args);
+        if (mod && (typeof mod === 'object' || typeof mod === 'function')) {
+          const spec = String(id).startsWith('node:') ? String(id) : 'node:' + String(id);
+          if (!kernel.moduleOrigins.has(mod)) kernel.moduleOrigins.set(mod, { specifier: spec });
+        }
+        return mod;
+      };
+      Object.defineProperty(patched, '__liveRuntimePatched', { value: true });
+      if (!(process.getBuiltinModule as any).__liveRuntimePatched) {
+        (process as any).getBuiltinModule = patched;
+      }
+    }
+
     if (!Object.prototype.hasOwnProperty.call(globalThis, '__kernel_stash')) {
       Object.defineProperty(globalThis, '__kernel_stash', {
         value: { value: undefined as unknown },
@@ -757,6 +775,22 @@ export class Kernel {
     this.definitions.delete(name);
   }
 
+  /** 删除一批顶层定义（从运行时与 image 中移除，不改 state）。 */
+  deleteDefinitions(names: string[]): string[] {
+    const removed: string[] = [];
+    for (const name of names) {
+      if (!NAME_RE.test(name) || RESERVED.has(name) || name.startsWith('__') || this.baseline.has(name)) continue;
+      if (!this.definitions.has(name)) continue;
+      this.removeDefinition(name);
+      removed.push(name);
+    }
+    if (removed.length) {
+      this.lastAppFingerprint = '';
+      this.save();
+    }
+    return removed;
+  }
+
   /** 当前应用版本列表（不包含 state）。 */
   appVersions(): Array<{ revision: number; at: string; current: boolean; definitions: number }> {
     return this.appHistory.map((s) => ({
@@ -794,7 +828,7 @@ export class Kernel {
   capture(): void {
     const current = new Set<string>();
     for (const name of Object.getOwnPropertyNames(globalThis)) {
-      if (this.baseline.has(name) || RESERVED.has(name)) continue;
+      if (this.baseline.has(name) || RESERVED.has(name) || name.startsWith('__')) continue;
       const value = (globalThis as any)[name];
       if (this.removed.has(name)) {
         if (value === undefined) continue;
@@ -830,7 +864,8 @@ export class Kernel {
           this.definitions.set(name, { name, kind: 'data', value: encodeValue(value) });
         }
       } catch (error: any) {
-        this.warn(name, `无法序列化: ${error?.message ?? error}`);
+        this.warn(name, `无法序列化，重启后将恢复为 undefined: ${error?.message ?? error}`);
+        this.definitions.set(name, { name, kind: 'data', value: encodeValue(undefined) });
       }
     }
     for (const name of [...this.definitions.keys()]) {

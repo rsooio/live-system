@@ -10,7 +10,8 @@
     "app": "npm run build && electron .",
     "test": "node --disable-warning=ExperimentalWarning test/smoke.ts && node --disable-warning=ExperimentalWarning test/bridge.ts",
     "test:electron": "npm run build && node --disable-warning=ExperimentalWarning test/electron-smoke.mjs",
-    "reset": "rm -rf workspace"
+    "reset": "rm -rf workspace",
+    "test:all": "npm test && npm run test:electron"
   },
   "devDependencies": {
     "electron": "^44.4.3"

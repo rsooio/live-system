@@ -297,3 +297,24 @@ textarea:disabled {
   color: #6f7d8e;
   text-align: center;
 }
+
+.msg a {
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+  word-break: break-all;
+}
+
+.msg code {
+  font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: #0f1319;
+  border: 1px solid #263040;
+  border-radius: 4px;
+  padding: 1px 4px;
+  color: #cbd5e1;
+}
+
+.msg strong {
+  color: #f0f6fc;
+  font-weight: 650;
+}

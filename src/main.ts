@@ -21,6 +21,17 @@ process.on('exit', () => kernel.save());
 process.on('SIGINT', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));
 
+// 可选生命周期钩子：定义 async function boot() 可在每次启动/恢复后重新建立 HTTP 服务等长期资源
+if (typeof (globalThis as any).boot === 'function') {
+  try {
+    await kernel.run('await boot()', { capture: false, save: false });
+    kernel.capture();
+    kernel.save();
+  } catch (error) {
+    console.error('boot 失败:', (error as Error)?.message ?? error);
+  }
+}
+
 const entry = process.env.LIVE_IPC === '1' ? 'bridgeMain' : 'main';
 if (typeof (globalThis as any)[entry] === 'function') {
   try {
