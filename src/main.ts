@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Kernel } from './kernel.ts';
@@ -8,12 +7,12 @@ const imagePath = process.env.LIVE_IMAGE || path.join(process.cwd(), 'workspace'
 
 const kernel = new Kernel({ imagePath });
 
-if (existsSync(imagePath)) {
-  await kernel.restoreImage();
-  console.log(`[runtime] restored ${imagePath}`);
+const restored = await kernel.restoreImage();
+if (restored) {
+  console.log(`[runtime] restored ${path.dirname(imagePath)}`);
 } else {
   await kernel.loadSeed(seedFile);
-  console.log(`[runtime] seed loaded -> ${imagePath}`);
+  console.log(`[runtime] seed loaded -> ${path.dirname(imagePath)}`);
 }
 
 kernel.startAutoSave();

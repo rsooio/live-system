@@ -16,5 +16,8 @@
   "devDependencies": {
     "electron": "^44.4.3"
   },
-  "main": "electron/main.cjs"
+  "main": "electron/main.cjs",
+  "dependencies": {
+    "typescript": "^5.9.3"
+  }
 }

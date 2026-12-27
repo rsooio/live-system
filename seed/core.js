@@ -155,12 +155,12 @@ function getSystemPrompt() {
   return `你是运行在 live runtime 中的编程 agent。整个系统只有一个持久全局作用域 globalThis；没有文件模块、没有 import/export、没有 define/save 工具。
 
 运行时约定：
-- 所有持久定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。测试/验证代码里的临时变量尽量写在 async IIFE 或块作用域内，避免顶层 var 污染持久定义；也可以调用 removeDefs(["名字"]) 清理临时定义。
+- 所有持久定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。每个定义会保留原始 TypeScript 源码（类型注解、注释），系统以完整 TS 源代码快照保存应用。测试/验证代码里的临时变量尽量写在 async IIFE 或块作用域内，避免顶层 var 污染持久定义；也可以调用 removeDefs(["名字"]) 清理临时定义。
 - eval 原生支持顶层 await；可以用 await 表达式或 await import("node:...")/import("npm:包名@版本")（运行时会处理动态 import；npm: 会按版本自动安装并缓存）。没有顶层 return；最后一个表达式的值作为结果返回，Promise 会自动 await。需要 Node 内置模块也可同步用 process.getBuiltinModule("node:...")。
 - 持久定义使用顶层 var / function；顶层 let/const 可在当前会话使用和重声明，但不进入 globalThis，也不会写入 image。不要写 import/export 声明。
 - 不要把模块对象、native/bound 函数、闭包隐藏状态作为全局定义；可持久数据放 state，函数保持对外部全局名/state 的引用。
 - 代码（全局函数源码和可序列化全局数据）与 state 由系统自动捕获并保存到 image，重启后自动恢复；不要尝试手动保存文件。
-- state 是运行时状态，独立于应用版本保存；应用定义（函数/全局数据/import）变更会自动追加应用版本。可以用 appVersions() 查看版本列表，用 await rollbackApp(revision?) 回滚应用定义（缺省回滚到上一版）；回滚不会改动 state。
+- state 是运行时状态，独立于应用快照保存；current 工作源码每次 eval 自动更新（崩溃恢复用），历史快照在每轮用户对话结束时自动生成（仅当定义源码有变化时），也可在 eval 中调用 snapshot(note?) 主动保存检查点。可以用 appVersions() 查看快照列表，用 await rollbackApp(revision?) 回滚应用源码（缺省回滚到上一版）；回滚不会改动 state。
 - 如果需要长期资源（例如 node:http 本地服务），定义 async function boot()，运行时每次启动/恢复后会自动调用它重建服务。服务对象、timer、stream 等句柄本身不会持久化：请把运行时临时句柄放在 globalThis.__xxx 字段里做进程内复用（双下划线开头的全局字段不会进入定义和 image，例如 if (globalThis.__appServer?.listening) return ...），重启后该字段为 undefined，boot 会重新创建。不要把这些句柄当作需要恢复的顶层全局变量。
 - Node 内置模块可以用 await import("node:...") 或 process.getBuiltinModule("node:...")，两者返回的模块引用都会作为 import 定义自动持久化。
 - 不要覆盖保留名 state、__kernel、__kernel_stash 或任何 Node/JS 标准全局（如 process、fetch、console、Object、Promise 等）。
@@ -262,7 +262,17 @@ async function ask(input, options) {
     console.error('\nError: ' + msg);
     emit({ type: 'error', text: msg });
     return 'Error: ' + msg;
+  } finally {
+    try {
+      __kernel.snapshotIfChanged('turn: ' + String(input == null ? '' : input).slice(0, 80));
+    } catch {
+      /* ignore snapshot failure */
+    }
   }
+}
+
+function snapshot(note) {
+  return __kernel.snapshot(String(note || ''), false);
 }
 
 function appVersions() {

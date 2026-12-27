@@ -101,11 +101,18 @@ try {
   const p1 = await runElectron('1');
   assert.equal(llmCalls, 2);
 
-  assert.ok(existsSync(imagePath));
-  const image = JSON.parse(readFileSync(imagePath, 'utf8'));
-  assert.equal(image.version, 3);
-  assert.ok(image.app.definitions.some((d) => d.name === 'electronAnswer' && d.kind === 'data'));
-  const state = decodeValue(image.runtime.state);
+  const dir = path.dirname(imagePath);
+  assert.ok(existsSync(path.join(dir, 'app.working.ts')));
+  assert.ok(existsSync(path.join(dir, 'snapshots.json')));
+  assert.ok(existsSync(path.join(dir, 'runtime-state.json')));
+  assert.equal(existsSync(imagePath), false);
+  const index = JSON.parse(readFileSync(path.join(dir, 'snapshots.json'), 'utf8'));
+  assert.ok(index.snapshots.length >= 2);
+  const currentMeta = index.snapshots.find((s) => s.revision === index.current);
+  const snapshotText = readFileSync(path.join(dir, 'snapshots', currentMeta.file), 'utf8');
+  assert.ok(snapshotText.includes('var electronAnswer = 6 * 7;'));
+  const stateFile = JSON.parse(readFileSync(path.join(dir, 'runtime-state.json'), 'utf8'));
+  const state = decodeValue(stateFile.state);
   assert.equal(state.electron, 42);
   assert.ok(Array.isArray(state.messages) && state.messages.length >= 4);
 

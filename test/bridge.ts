@@ -159,11 +159,20 @@ try {
   assert.ok(Array.isArray(versions) && versions.length >= 1);
   await runtime.close();
 
-  assert.ok(existsSync(imagePath));
-  const image = JSON.parse(readFileSync(imagePath, 'utf8'));
-  assert.equal(image.version, 3);
-  assert.ok(image.app.definitions.some((d: any) => d.name === 'bridgeAnswer' && d.kind === 'data'));
-  const state = decodeValue(image.runtime.state) as any;
+  const dir = path.dirname(imagePath);
+  assert.ok(existsSync(path.join(dir, 'app.working.ts')));
+  assert.ok(existsSync(path.join(dir, 'snapshots.json')));
+  assert.ok(existsSync(path.join(dir, 'runtime-state.json')));
+  assert.equal(existsSync(imagePath), false);
+  const index = JSON.parse(readFileSync(path.join(dir, 'snapshots.json'), 'utf8'));
+  assert.equal(index.version, 1);
+  assert.ok(index.snapshots.length >= 2, 'baseline + 回合结束快照');
+  const currentMeta = index.snapshots.find((s: any) => s.revision === index.current);
+  const snapshotText = readFileSync(path.join(dir, 'snapshots', currentMeta.file), 'utf8');
+  assert.ok(snapshotText.includes('var bridgeAnswer = 20 + 22;'));
+  assert.ok(readFileSync(path.join(dir, 'app.working.ts'), 'utf8').includes('var bridgeAnswer = 20 + 22;'));
+  const stateFile = JSON.parse(readFileSync(path.join(dir, 'runtime-state.json'), 'utf8'));
+  const state = decodeValue(stateFile.state) as any;
   assert.equal(state.bridge, 42);
   assert.ok(Array.isArray(state.messages) && state.messages.length >= 4);
 
