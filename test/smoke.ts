@@ -50,6 +50,16 @@ if (!phase) {
   assert.equal(out.result, 10);
   assert.equal(globalThis.y, 5);
 
+  // inspector replMode: 原生顶层 await、async 初始化、动态 import
+  assert.equal(await kernel.run('await Promise.resolve(40) + 2'), 42);
+  assert.equal(await kernel.run('var ax = await Promise.resolve(5); ax * 2'), 10);
+  assert.equal(globalThis.ax, 5);
+  const awaitOut = JSON.parse(await kernel.run('evalTool({ code: "var ay = await Promise.resolve(7); ay + 1" })'));
+  assert.equal(awaitOut.result, 8);
+  assert.equal(globalThis.ay, 7);
+  assert.equal(await kernel.run('(await import("node:path")).join("a", "b")'), 'a/b');
+  assert.equal(await kernel.run('let tempLexical = await Promise.resolve(3); tempLexical'), 3);
+
   assert.equal(await kernel.run('var mul = (a, b) => a * b; mul(6, 7)'), 42);
   assert.equal(await kernel.run('function add(a, b) { return a * b; } add(3, 4)'), 12);
 
@@ -61,7 +71,7 @@ if (!phase) {
   assert.equal(await kernel.run('state.answer = 42; state.nested = { arr: [1, 2] }; state.answer'), 42);
   assert.equal(await kernel.run('state.nested.arr.push(3); state.nested.arr.length'), 3);
 
-  assert.throws(() => kernel.compile('var = ;'), /SyntaxError|Unexpected/);
+  await assert.rejects(() => kernel.run('var = ;'), /SyntaxError|Unexpected/);
   await assert.rejects(() => kernel.run('var fetch = 1;'), /保留的全局名/);
   assert.equal(typeof globalThis.fetch, 'function');
 
@@ -80,6 +90,8 @@ if (!phase) {
 
   assert.equal(globalThis.x, 20);
   assert.equal(globalThis.y, 5);
+  assert.equal(globalThis.ax, 5);
+  assert.equal(globalThis.ay, 7);
   assert.equal(globalThis.state.answer, 42);
   assert.equal(globalThis.state.autoSaved, 'yes');
   assert.deepEqual(globalThis.state.nested.arr, [1, 2, 3]);

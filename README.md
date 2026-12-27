@@ -47,15 +47,16 @@ workspace/image.json
 └── state: v8 序列化数据
 ```
 
-`eval` 以全局脚本方式执行代码：
+`eval` 使用 Node inspector 的 `Runtime.evaluate({ replMode: true })` 在全局作用域执行代码：
 
-- 顶层 `var x = ...` 会创建或更新 `globalThis.x`
-- 已有函数闭包共享同一个全局环境，立即看到新绑定
-- 脚本最后一个表达式的值作为结果返回，Promise 会被自动 await
+- 原生支持顶层 `await`
+- 顶层 `var x = ...` 会创建或更新 `globalThis.x`，已有函数闭包立即看到新绑定
+- 最后一个表达式的值作为结果返回，Promise 会被自动 await
 - 支持 TS 类型擦除
-- 没有顶层 `return` / 顶层 `await`；需要异步多步时使用 `(async () => { ... })()`
-- 顶层定义只用 `var` / `function`；`let` / `const` 不会进入全局对象
-- 需要 Node 模块时在函数内使用 `await import("node:...")` 或 `process.getBuiltinModule("node:...")`
+- 动态 `import("node:...")` / `import("pkg")` 可用（内核改写到 `__kernel.importModule`）
+- 没有顶层 `return`
+- 持久顶层定义使用 `var` / `function`；顶层 `let` / `const` 在当前会话的 global lexical 中可用且可重声明，但不进入 `globalThis`，不会写入 image
+- 需要 Node 内置模块也可同步使用 `process.getBuiltinModule("node:...")`
 
 ## 工具
 
@@ -86,6 +87,7 @@ workspace/image.json
 - 不要保存模块 namespace、socket、timer、native/bound 函数到全局定义或 `state`
 - 类的顶层声明请使用 `var Foo = class Foo { ... }`（顶层 `class` 声明不会成为 `globalThis` 属性）
 - 全局脚本共享同一 realm；没有隔离沙箱
+- 顶层 `let/const/class` 声明存在于 inspector REPL 的 global lexical 环境，不进入 `globalThis`，因此不会被自动写入 image；需要持久化的定义请使用 `var` / `function`
 - 函数源码恢复依赖 `Function.prototype.toString()`；外部闭包状态不会保留
 - 目前 `v8.serialize()` 仅支持可结构化克隆的数据；函数、Promise、native 对象会保存失败并给出警告
 
@@ -93,7 +95,7 @@ workspace/image.json
 
 | 路径 | 说明 |
 |---|---|
-| `src/kernel.ts` | 宿主内核：全局作用域执行、定义捕获、image 读写、自动保存、基线保护 |
+| `src/kernel.ts` | 宿主内核：inspector `replMode` 全局执行、定义捕获、image 读写、自动保存、基线保护、动态 import 改写 |
 | `src/main.ts` | 入口：加载/恢复 image，启动自动保存，调用运行时的 `main()` |
 | `seed/core.js` | 运行时内的核心定义：`eval/search/read` 工具、LLM 调用、agent 循环、REPL |
 | `test/smoke.ts` | 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、自动保存、跨进程恢复 |

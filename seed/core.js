@@ -107,7 +107,7 @@ var tools = [
     function: {
       name: 'eval',
       description:
-        '在当前全局运行时作用域执行 JS/TS 脚本。顶层 var/function 声明会直接创建或更新全局定义；最后一个表达式的值作为结果返回，Promise 会自动 await。没有顶层 return/await；需要异步多步时用 (async () => { ... })()。代码与 state 由系统自动保存。',
+        '在当前全局运行时作用域执行 JS/TS 脚本。支持顶层 await；顶层 var/function 声明会直接创建或更新全局定义；最后一个表达式的值作为结果返回，Promise 会自动 await。没有顶层 return。代码与 state 由系统自动保存。',
       parameters: {
         type: 'object',
         properties: {
@@ -155,11 +155,12 @@ function getSystemPrompt() {
   return `你是运行在 live runtime 中的编程 agent。整个系统只有一个持久全局作用域 globalThis；没有文件模块、没有 import/export、没有 define/save 工具。
 
 运行时约定：
-- 所有定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。
-- 顶层定义只用 var / function；不要用顶层 let/const（不会进入全局对象），不要写顶层 return/await/import/export；需要异步多步或返回值时用 (async () => { ... })()，需要 Node 模块时在函数内用 await import("node:...") 或 process.getBuiltinModule("node:...")。
+- 所有持久定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。
+- eval 原生支持顶层 await；可以用 await 表达式或 await import("node:...")（运行时会处理动态 import）。没有顶层 return；最后一个表达式的值作为结果返回，Promise 会自动 await。需要 Node 内置模块也可同步用 process.getBuiltinModule("node:...")。
+- 持久定义使用顶层 var / function；顶层 let/const 可在当前会话使用和重声明，但不进入 globalThis，也不会写入 image。不要写 import/export 声明。
 - 不要把模块对象、native/bound 函数、闭包隐藏状态作为全局定义；可持久数据放 state，函数保持对外部全局名/state 的引用。
 - 代码（全局函数源码和可序列化全局数据）与 state 由系统自动捕获并保存到 image，重启后自动恢复；不要尝试手动保存文件。
-- 不要覆盖保留名 state、__kernel 或任何 Node/JS 标准全局（如 process、fetch、console、Object、Promise 等）。
+- 不要覆盖保留名 state、__kernel、__kernel_stash 或任何 Node/JS 标准全局（如 process、fetch、console、Object、Promise 等）。
 
 工具：
 - eval(code)：在全局作用域执行脚本，返回最后一个表达式的结果（Promise 自动 await）；这是修改定义和测试的主要方式。

@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
-import v8 from 'node:v8';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
+import * as inspector from 'node:inspector';
+import v8 from 'node:v8';
 
 interface FunctionDef {
   name: string;
@@ -25,17 +27,142 @@ interface Image {
   state: string;
 }
 
-const RESERVED = new Set(['state', '__kernel']);
+const RESERVED = new Set(['state', '__kernel', '__kernel_stash']);
 const NAME_RE = /^[A-Za-z_$][\w$]*$/;
+
+function skipString(s: string, i: number, quote: string): number {
+  let j = i + 1;
+  while (j < s.length) {
+    if (s[j] === '\\') j += 2;
+    else if (s[j] === quote) return j + 1;
+    else j++;
+  }
+  return j;
+}
+
+function skipTemplateExpr(s: string, i: number): number {
+  let j = i;
+  let depth = 0;
+  while (j < s.length) {
+    const c = s[j];
+    if (c === "'" || c === '"') {
+      j = skipString(s, j, c);
+      continue;
+    }
+    if (c === '`') {
+      j = skipTemplate(s, j);
+      continue;
+    }
+    if (c === '/' && s[j + 1] === '/') {
+      const nl = s.indexOf('\n', j + 2);
+      j = nl < 0 ? s.length : nl + 1;
+      continue;
+    }
+    if (c === '/' && s[j + 1] === '*') {
+      const close = s.indexOf('*/', j + 2);
+      j = close < 0 ? s.length : close + 2;
+      continue;
+    }
+    if (c === '{') depth++;
+    else if (c === '}') {
+      depth--;
+      if (depth === 0) return j + 1;
+    }
+    j++;
+  }
+  return j;
+}
+
+function skipTemplate(s: string, i: number): number {
+  let j = i + 1;
+  while (j < s.length) {
+    const c = s[j];
+    if (c === '\\') j += 2;
+    else if (c === '`') return j + 1;
+    else if (c === '$' && s[j + 1] === '{') j = skipTemplateExpr(s, j + 1);
+    else j++;
+  }
+  return j;
+}
+
+/**
+ * inspector Runtime.evaluate 的 replMode 不提供动态 import 回调，
+ * 这里把独立的 import(...) 改写到 kernel.importModule(...)。
+ */
+function rewriteDynamicImports(code: string): string {
+  let out = '';
+  let i = 0;
+  let prevSig = '';
+  while (i < code.length) {
+    const c = code[i];
+    const next = code[i + 1];
+    if (c === '/' && next === '/') {
+      const nl = code.indexOf('\n', i + 2);
+      const j = nl < 0 ? code.length : nl;
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      const close = code.indexOf('*/', i + 2);
+      const j = close < 0 ? code.length : close + 2;
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      const j = skipString(code, i, c);
+      out += code.slice(i, j);
+      i = j;
+      prevSig = c;
+      continue;
+    }
+    if (c === '`') {
+      const j = skipTemplate(code, i);
+      out += code.slice(i, j);
+      i = j;
+      prevSig = '`';
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1;
+      while (j < code.length && /[\w$]/.test(code[j])) j++;
+      const word = code.slice(i, j);
+      if (word === 'import' && prevSig !== '.') {
+        let k = j;
+        while (k < code.length && /\s/.test(code[k])) k++;
+        if (code[k] === '(') {
+          out += '__kernel.importModule';
+          i = j;
+          prevSig = 'e';
+          continue;
+        }
+      }
+      out += word;
+      i = j;
+      prevSig = word[word.length - 1];
+      continue;
+    }
+    if (!/\s/.test(c)) prevSig = c;
+    out += c;
+    i++;
+  }
+  return out;
+}
 
 /**
  * 极简 live runtime。
  *
- * 唯一作用域是当前 Node realm 的 globalThis：
- * - 定义由全局脚本里的顶层 var / function 声明产生
- * - eval 通过全局脚本执行，var 声明直接更新全局绑定
- * - 宿主只提供 state 与运行代码入口；工具和 agent 循环都是全局定义
- * - 每次 run 后自动捕获全局定义源码/数据并保存 image；state 也自动快照
+ * 唯一作用域是当前 Node realm 的 globalThis；代码通过 inspector
+ * Runtime.evaluate({ replMode: true }) 执行，因此：
+ * - 原生支持顶层 await
+ * - 顶层 var/function/let/const 都进入同一个持久全局环境
+ * - 返回值是真正的 live 对象，不经过 JSON 反序列化
+ *
+ * 每次求值后自动扫描 globalThis 捕获全局定义：
+ * - 函数/类表达式通过 Function.prototype.toString() 保存源码
+ * - 非函数全局数据通过 v8.serialize() 保存值快照
+ * - state 通过 v8.serialize() 保存
  */
 export class Kernel {
   readonly state: Record<string, any>;
@@ -45,12 +172,25 @@ export class Kernel {
   private warned = new Set<string>();
   private lastSaved = '';
   private timer: ReturnType<typeof setInterval> | null = null;
+  private session: inspector.Session | null = null;
+  private ready: Promise<void> | null = null;
+  private stashObjectId = '';
+  private readonly objectGroup = `live-runtime-${Math.random().toString(36).slice(2)}`;
+  private readonly stashGroup = `live-runtime-stash-${Math.random().toString(36).slice(2)}`;
+  private readonly requireFromCwd = createRequire(path.join(process.cwd(), '__live_runtime__.cjs'));
 
   constructor(opts: { imagePath: string; state?: Record<string, any> }) {
     this.imagePath = path.resolve(opts.imagePath);
     this.state = opts.state ?? {};
 
-    // 注入运行时边界对象：state 和内核入口，不进入定义注册表
+    if (!Object.prototype.hasOwnProperty.call(globalThis, '__kernel_stash')) {
+      Object.defineProperty(globalThis, '__kernel_stash', {
+        value: { value: undefined as unknown },
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
     Object.defineProperty(globalThis, 'state', {
       value: this.state,
       writable: false,
@@ -70,33 +210,119 @@ export class Kernel {
     }
   }
 
-  private compile(code: string): vm.Script {
-    const js = stripTypeScriptTypes(code, { mode: 'strip' });
-    return new vm.Script(js, {
-      filename: 'live-runtime.js',
-      // 允许 vm 全局脚本里的 import(...)
-      importModuleDynamically: (vm as any).constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  private post(method: string, params: Record<string, unknown>): Promise<any> {
+    return new Promise((resolve, reject) => {
+      this.session!.post(method, params, (error: Error | null, result: any) => {
+        if (error) reject(error);
+        else resolve(result);
+      });
     });
   }
 
-  /** 在当前全局作用域运行一段脚本；脚本最后一个表达式的值作为结果返回。 */
+  private ensureInspector(): Promise<void> {
+    if (!this.ready) this.ready = this.setupInspector();
+    return this.ready;
+  }
+
+  private async setupInspector(): Promise<void> {
+    const session = new inspector.Session();
+    session.connect();
+    this.session = session;
+    await this.post('Runtime.enable', {});
+    const res = await this.post('Runtime.evaluate', {
+      expression: 'globalThis.__kernel_stash',
+      objectGroup: this.stashGroup,
+      silent: true,
+    });
+    this.stashObjectId = res?.result?.objectId;
+    if (!this.stashObjectId) throw new Error('无法创建 inspector stash');
+  }
+
+  /** 将 inspector 返回值转换为当前 realm 的 live JS 值。 */
+  private async toLiveValue(remote: any): Promise<any> {
+    if (!remote) return undefined;
+    if (remote.objectId !== undefined) {
+      const response = await this.post('Runtime.callFunctionOn', {
+        functionDeclaration: 'function(stash) { stash.value = this; }',
+        objectId: remote.objectId,
+        arguments: [{ objectId: this.stashObjectId }],
+        objectGroup: this.objectGroup,
+      });
+      if (response?.exceptionDetails) throw new Error('无法取回 live value');
+      const value = (globalThis as any).__kernel_stash.value;
+      (globalThis as any).__kernel_stash.value = undefined;
+      return value;
+    }
+    if (remote.type === 'undefined') return undefined;
+    if (Object.prototype.hasOwnProperty.call(remote, 'value')) return remote.value;
+    if (remote.unserializableValue !== undefined) {
+      const u = String(remote.unserializableValue);
+      if (u === 'NaN') return NaN;
+      if (u === 'Infinity') return Infinity;
+      if (u === '-Infinity') return -Infinity;
+      if (u === '-0') return -0;
+      if (u.endsWith('n')) {
+        try {
+          return BigInt(u.slice(0, -1));
+        } catch {
+          return u;
+        }
+      }
+      return u;
+    }
+    return undefined;
+  }
+
+  private async exceptionToError(details: any, result: any): Promise<unknown> {
+    try {
+      const value = await this.toLiveValue(details.exception ?? result);
+      if (value instanceof Error) return value;
+      return new Error(String(value));
+    } catch {
+      return new Error(details?.text || 'evaluation failed');
+    }
+  }
+
+  /** 在当前全局作用域运行脚本，replMode 原生支持顶层 await。 */
   async run(
     code: string,
     opts: { timeout?: number; capture?: boolean; save?: boolean; protect?: boolean } = {},
   ): Promise<any> {
-    const script = this.compile(code);
-    let value: any;
+    await this.ensureInspector();
+
     let failure: unknown = null;
     let failed = false;
+    let value: any;
+
     try {
-      value = script.runInThisContext({
+      let js = stripTypeScriptTypes(code, { mode: 'strip' });
+      js = rewriteDynamicImports(js);
+      const response = await this.post('Runtime.evaluate', {
+        expression: `${js}\n//# sourceURL=live-runtime.js`,
+        replMode: true,
+        awaitPromise: false,
+        returnByValue: false,
+        generatePreview: false,
+        throwOnSideEffect: false,
         timeout: opts.timeout ?? 30_000,
-        displayErrors: true,
-      } as any);
-      if (value && typeof value.then === 'function') value = await value;
+        objectGroup: this.objectGroup,
+      });
+      if (response?.exceptionDetails) {
+        failure = await this.exceptionToError(response.exceptionDetails, response.result);
+        failed = true;
+      } else {
+        value = await this.toLiveValue(response.result);
+        if (value && typeof value.then === 'function') value = await value;
+      }
     } catch (error) {
       failed = true;
       failure = error;
+    } finally {
+      try {
+        await this.post('Runtime.releaseObjectGroup', { objectGroup: this.objectGroup });
+      } catch {
+        /* ignore */
+      }
     }
 
     if (opts.protect !== false) {
@@ -113,6 +339,23 @@ export class Kernel {
     }
     if (failed) throw failure;
     return value;
+  }
+
+  /** 运行时动态 import 的解析入口（由代码里的 import(...) 改写而来）。 */
+  async importModule(specifier: string, attributes?: Record<string, string>): Promise<any> {
+    let target = String(specifier);
+    if (!target.startsWith('node:') && !target.startsWith('file:') && !target.startsWith('data:')) {
+      try {
+        target = this.requireFromCwd.resolve(target);
+      } catch {
+        /* 留给 import 自己解析 */
+      }
+    }
+    if (target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target)) {
+      target = pathToFileURL(target).href;
+    }
+    const opts = attributes && Object.keys(attributes).length ? { with: attributes } : undefined;
+    return await import(target, opts as any);
   }
 
   /** 从定义源重新执行时初始化种子脚本。 */
@@ -272,7 +515,7 @@ export class Kernel {
       }
       if (!dirty) continue;
       changed.push(key);
-      if (key === 'state' || key === '__kernel') continue;
+      if (key === 'state' || key === '__kernel' || key === '__kernel_stash') continue;
       try {
         Object.defineProperty(globalThis, key, saved);
       } catch {
