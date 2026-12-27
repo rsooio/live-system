@@ -7,32 +7,18 @@
 - agent 只用三个工具：`eval`、`search`、`read`
 - 工具实现、agent 循环本身也是全局定义
 - 宿主只负责创建 `state`、执行代码；代码定义和 `state` 由系统自动保存为 image
-- 没有 `// @def` 标记、没有文件编辑工具、没有 `define/save` 工具
+- 所有前端都由运行时提供：聊天界面、应用页面、客户端 JSX 脚本和 UnoCSS wind 样式都在 `seed/core.tsx` 中定义，Electron 只是加载运行时 URL 的窗口壳
 
 ## 运行
-
-### 桌面应用（Electron）
 
 ```bash
 cd /home/rs/live-system
 npm install
 export DEEPSEEK_API_KEY=sk-...
-npm run app
+npm run app          # 构建 runtime 并打开 Electron 窗口
 ```
 
-`npm run app` 会先把 runtime 编译到 `dist/`，再启动 Electron 窗口。
-窗口只负责聊天界面；runtime 运行在独立子进程中，通过 IPC 通信，包含持久作用域、工具和 agent 循环。
-
-- 开发模式下数据库默认在 `workspace/runtime.db`（与 CLI 共用）
-- 打包后的应用数据库在 Electron `userData/workspace/runtime.db`
-- `npm run build` 只编译 runtime
-- `npm run test:electron` 运行 Electron 端到端冒烟测试（xvfb / 无头 Linux 可用）
-- `npm run test:all` 同时跑 runtime/bridge 与 Electron 端到端测试
-- `npm run reset` 删除 `workspace/`
-- 新会话、工具调用卡片、历史恢复、应用自动持久化都在 UI 中直接可见
-- 聊天消息中的 `http://127.0.0.1:...` / `http://localhost:...` 链接点击后会在独立的 Electron 应用窗口中打开，可直接操作 agent 创建的游戏/小应用
-- 运行时支持 `async function boot()`：每次启动/恢复后自动执行，用于重新启动 agent 创建的本地 HTTP 服务
-- `globalThis.__xxx` 双下划线字段是进程内临时句柄区域，不进入定义列表和 image；`removeDefs([...])` 可清理临时定义
+`npm run app` 先把 runtime 编译到 `dist/`，再启动 Electron。窗口等待 runtime 启动后加载 `http://127.0.0.1:43123/`（`LIVE_PORT` 可覆盖）。
 
 ### 命令行 REPL
 
@@ -41,134 +27,171 @@ export DEEPSEEK_API_KEY=sk-...
 npm run play
 ```
 
-启动后进入 REPL，直接输入任务即可。运行时数据保存在 `workspace/runtime.db`，重启自动恢复。
-`npm test` 运行 runtime + IPC bridge 冒烟测试。
+启动后进入 REPL；同时运行时会在 `http://127.0.0.1:43123/` 提供聊天界面。`Ctrl+D` 退出。
 
 环境变量：
 
 - `DEEPSEEK_API_KEY`：模型 API key
 - `DEEPSEEK_MODEL`：默认 `deepseek-chat`
 - `DEEPSEEK_ENDPOINT`：默认 DeepSeek completions 接口
-- `LIVE_DATA_DIR`：自定义运行时数据目录（默认 `workspace/`，数据库为其中的 `runtime.db`）
+- `LIVE_DATA_DIR`：数据目录（默认 `workspace/`，数据库为其中的 `runtime.db`；Electron 打包版在 `userData/workspace/`）
+- `LIVE_PORT`：运行时唯一 Web 端口，默认 `43123`；`0` 表示随机端口（测试用）
 
-## 模型
+### 测试
+
+- `npm test`：runtime/kernel、IPC bridge、Web 运行时冒烟测试
+- `npm run test:electron`：Electron 端到端测试（窗口加载运行时界面、发送消息、流式事件、历史恢复）
+- `npm run test:all`：以上全部
+- `npm run reset`：删除 `workspace/`
+
+## 架构
 
 ```text
-宿主 Kernel
+宿主 Kernel（src/kernel.ts，框架无关）
 ├── 创建 state（挂到 globalThis.state）
-├── 提供运行代码的能力
+├── inspector Runtime.evaluate({ replMode: true }) 执行代码
+├── 通用 TS/TSX 解析与转换：TS 类型擦除 + JSX → jsx / Fragment 工厂调用
+├── 快照保存完整的 TS/TSX 原始源码
+├── 模块解析：node: / 相对 / 裸模块（cwd 与运行时根目录） / npm:缓存
 └── 自动捕获全局定义并保存 image
 
-globalThis（唯一持久作用域）
+globalThis（唯一持久作用域，seed/core.tsx 初始化）
 ├── state                     ← 唯一持久数据根
-├── 顶层 function / var 定义  ← 运行时代码
-├── evalTool / searchTool / readTool
-├── tools                     ← 暴露给 LLM 的 3 个工具 schema
-└── complete / invoke / ask / main ...（agent 循环与 REPL）
+├── 顶层 function / var 定义  ← 运行时代码（含 JSX 组件）
+├── jsx / Fragment / hooks    ← 运行时注入的 JSX 工厂与 React 兼容 hooks
+├── tools / evalTool / searchTool / readTool
+├── 统一 Web 运行时：Hono app、UnoCSS 生成器、客户端脚本编译、ChatApp、defineApp
+└── complete / invoke / ask / main / bridgeMain / boot
 
 workspace/runtime.db（SQLite）
 ├── meta(key, value)        ← current_revision / working_source 等元数据
 ├── snapshots(revision, at, note, source, definitions)
-│                            ← 完整 TypeScript 源码快照（每个版本一行完整源码，不是增量）
+│                            ← 完整 TS/TSX 源码快照（不是增量）
 └── runtime_state(id=1, at, data)
                              ← 独立编码的 runtime state，不属于应用快照
-
-workspace/npm/              ← npm: 导入缓存
 ```
 
-`eval` 使用 Node inspector 的 `Runtime.evaluate({ replMode: true })` 在全局作用域执行代码：
+### Kernel 的通用 TSX 转换
 
-- 原生支持顶层 `await`
-- 顶层 `var x = ...` 会创建或更新 `globalThis.x`，已有函数闭包立即看到新绑定
-- 最后一个表达式的值作为结果返回，Promise 会被自动 await
-- 支持 TS 类型擦除
-- 动态 `import("node:...")` / `import("pkg")` 可用（内核改写到 `__kernel.importModule`）
-- `import("npm:包名@x.x.x")` 会自动安装到同目录的 `npm/` 缓存并按版本隔离，再导入；源码中的 `await import(...)` 会原样进入快照，重启时重新执行（必要时重新安装）
-- 没有顶层 `return`
-- 持久顶层定义使用 `var` / `function`；顶层 `let` / `const` 在当前会话的 global lexical 中可用且可重声明，但不进入 `globalThis`，不会进入快照
-- 需要 Node 内置模块也可同步使用 `process.getBuiltinModule("node:...")`
+- `src/kernel.ts` 不引用 Hono / UnoCSS / 应用注册逻辑。
+- 检测到 JSX 时使用 TypeScript `transpileModule` 输出经典工厂调用（默认工厂名 `jsx` / `Fragment`，可通过 `Kernel` 构造参数 `jsxFactory` / `jsxFragmentFactory` 配置）；普通 TS/JS 仍使用 Node `stripTypeScriptTypes`。
+- 运行时 seed 在全局定义 `var jsx = liveJsxServer.jsx; var Fragment = ...` 和 hooks，把具体工厂注入给 kernel 生成的代码。
+- `parseDefinitionSources` 识别 TSX 并保留 JSX 原文切片；快照、`read`/`search` 源码视图看到的都是原始 TSX。
+- `__kernel.transform(code)` 提供不执行的通用 TS/TSX → JS 转换，供运行时编译浏览器客户端组件。
 
-## 工具
+### 运行时依赖
+
+`seed/core.tsx` 通过顶层 `var ... = await import(...)` 加载以下宿主依赖（在 `package.json` 中声明，kernel 会从运行时根目录 `node_modules` 解析）：
+
+- `hono`：统一 Web app 与 SSR JSX
+- `@hono/node-server`：Node HTTP 适配（`overrideGlobalObjects: false`，不污染宿主全局）
+- `@unocss/core` + `@unocss/preset-wind3`：wind 原子类 CSS
+- `hono/jsx/dom`：客户端 JSX DOM 渲染与 hooks；浏览器直接加载 `/__live/vendor/hono/...` 下的原始 ESM 模块
+
+任意第三方包仍可通过 `await import("npm:包名@版本")` 导入，自动安装到 `<dataDir>/npm/` 缓存。
+
+## 统一 Web 运行时
+
+所有应用共享同一个 Hono app 和唯一端口（默认 `43123`）：
+
+| 路径 | 作用 |
+|---|---|
+| `/` | 运行时提供的聊天界面（`ChatApp`，hono/jsx/dom 客户端状态 + UnoCSS） |
+| `/apps` | 已注册应用列表 |
+| `/apps/<name>/` | 应用页面（自动带 UnoCSS 与客户端组件脚本） |
+| `/apps/<name>/api/...` 等 | 应用自己的 Hono 路由（由 `routes(app)` 注册） |
+| `/__live/uno.css` | 从当前运行时源码自动生成的 UnoCSS wind CSS（按源码缓存） |
+| `/__live/client/chat.js` | 从 `ChatApp` 定义实时编译的客户端 JS |
+| `/__live/client/<name>.js` | 从应用 `component` 定义实时编译的客户端 JS |
+| `/__live/vendor/hono/*` | Hono JSX DOM 浏览器运行时 ESM 文件 |
+| `/__live/api/history` | 聊天历史 |
+| `/__live/api/chat` | POST 聊天，NDJSON 流式返回 agent 事件与结果 |
+
+- 页面 HTML 是客户端渲染壳：`<div id="app"></div>` + 模块脚本 + `/__live/uno.css`。
+- `boot()` 在每次启动/恢复后建立唯一的 `@hono/node-server` 服务；应用定义、路由和组件都从恢复后的全局定义实时解析，不需要重启。
+- 服务端渲染可直接使用 `renderPage(title, <Page />)` 生成带 UnoCSS 的完整 HTML。
+
+### 应用开发规范
+
+agent 在 `eval` 中用顶层 `var` 定义应用并注册：
+
+```tsx
+function CounterView() {
+  const [count, setCount] = useState(0);
+  return (
+    <div class="flex min-h-screen items-center justify-center bg-slate-900">
+      <button class="rounded-xl bg-blue-600 px-4 py-2 text-white" onClick={() => setCount(count + 1)}>
+        {count}
+      </button>
+    </div>
+  );
+}
+
+var counterApp = defineApp({
+  name: 'counter',
+  title: '计数器',
+  component: CounterView, // 可选：顶层具名客户端组件，组件体自包含
+  routes: (app) => {      // 可选：挂载在 /apps/counter 下的 Hono 路由
+    app.get('/api/count', (c) => c.json({ count: Number(state.counterValue ?? 0) }));
+    app.post('/api/count', async (c) => {
+      const body = await c.req.json();
+      state.counterValue = Number(body.value);
+      return c.json({ count: state.counterValue });
+    });
+  },
+});
+```
+
+约束：
+
+- 所有应用必须用 `defineApp({ name, title, component?, routes? })` 注册到同一个 Hono app；禁止创建 `node:http` 服务或监听其他端口。
+- `component` 必须是顶层具名定义且自包含：只能在内部定义辅助函数，不能引用其他运行时全局变量；可用名字只有 `jsx`、`Fragment`、hooks（`useState` / `useEffect` / `useRef` / `useMemo` / `useCallback` / `useReducer` / `useContext` / `useLayoutEffect` / `useId`）和浏览器 API。
+- 样式直接用 UnoCSS wind 原子类；服务端持久数据放 `state`，客户端通过 `/apps/<name>/api/...` 访问。
+- 用 `appUrl('name')` 生成完整 URL（如 `http://127.0.0.1:43123/apps/counter/`）；应用前缀的根路由 `/` 由运行时自动挂载页面壳。
+- 应用定义或组件被重定义后立即生效（路由和客户端脚本按请求解析当前全局函数）；`removeDefs([...])` 与 `rollbackApp()` 会同步重建应用注册表。
+
+## 工具与 agent
 
 | 工具 | 说明 |
 |---|---|
-| `eval(code)` | 在全局作用域执行脚本，修改定义/state 并直接测试 |
+| `eval(code)` | 在全局作用域执行 JS/TS/TSX 脚本，修改定义/state 并直接测试 |
 | `search(pattern, context?)` | 在当前运行时源码视图中正则搜索 |
 | `read(start_line?, end_line?)` | 读取源码视图行片段 |
 
-没有 `define`：在 `eval` 中直接写顶层 `var` / `function` 即可更新定义，系统自动持久化。
+没有 `define`：在 `eval` 中直接写顶层 `var` / `function` 即可更新定义，系统自动持久化。回复时给出 `appUrl('<name>')` 得到的地址。
 
-## 用户自定义应用与游戏
+## 持久化
 
-在聊天里可以直接要求 agent 创建完整可交互应用，例如：
+数据库：`workspace/runtime.db`
 
-> 实现一个本地可玩的打地鼠小游戏，通过 node:http 提供页面，定义 boot() 自动启动服务。
+- `meta`：`current_revision`、`working_source`
+- `snapshots`：`revision / at / note / source / definitions`，每行保存完整 TS/TSX 源码快照
+- `runtime_state`：独立编码的 runtime `state`，每 500ms 自动保存
 
-agent 会通过 `eval` 定义 HTML/CSS/JS、请求处理函数、`boot()` 和必要的 import 定义，然后回复本地地址。
-点击消息里的本地地址会在 Electron 应用窗口中打开，可直接操作。应用数据放 `state`（独立于应用版本持久化），服务句柄放 `globalThis.__xxx` 临时字段，重启后 `boot()` 会自动重新建立服务并恢复 `state` 数据。
+每次 `eval` 更新 working（崩溃恢复用），不生成历史快照；`ask` 回合结束时由 `snapshotIfChanged` 仅在源码变化时生成快照，`snapshot(note?)` 可手动打检查点，默认保留最近 100 个快照。`rollbackApp(revision?)` 只恢复应用源码，不修改 `state`，并同步重建应用注册表。重启时从 `working_source` 恢复最新定义、重新执行 `boot()` 启动共享 Web 服务。
 
-工作区保留了一次深度体验的结果：`workspace/runtime.db` 中包含打地鼠游戏、最高分 13、完整 TS 源码快照和历史对话；执行 `npm run app` 打开即可看到并继续使用。`npm run reset` 可恢复空白核心。
+`globalThis.__xxx` 双下划线字段是进程内临时句柄区域，不进入定义列表和 image。
 
-## 持久化：SQLite + TS 源码完整快照 + 独立 state
+## 当前工作区与存档
 
-**存储使用 SQLite（`workspace/runtime.db`）。** 三张表职责清晰：
-
-- `meta`：`current_revision`、`working_source` 等当前运行元数据
-- `snapshots`：`revision / at / note / source / definitions`，每一行保存**完整的 TypeScript 定义源码**（快照，不是增量 changes）
-- `runtime_state`：单行保存独立编码的 runtime `state`
-
-**定义源码保留完整 TypeScript 信息。** `eval` 提交的代码先用 TypeScript AST 提取顶层定义声明（`var` / `function`，以及顶层 `name = rhs` 赋值），保存原始源码切片：参数/返回类型、泛型、注释、格式都不丢失；不再使用 `Function.prototype.toString()`。
-
-**每次 eval 更新 working，不生成历史快照。**
-- `kernel.run(code)` 执行后解析本次代码中的定义源码，更新当前源码表，并把完整当前源码写入 SQLite `meta.working_source`
-- working 是崩溃恢复用的“最新工作状态”，不进入历史版本列表
-- 只改变 `state` 的操作不触碰 working 和 snapshots
-
-**历史快照是完整的 TS 源文件文本，由 SQLite 事务保存。**
-- 快照生成时机：
-  1. `loadSeed()` 生成 baseline 快照
-  2. agent 每一轮对话结束时由 `ask` 自动调用 `snapshotIfChanged('turn: ...')`：只有定义源码相对当前快照发生变化才生成一个新快照，避免每个中间 eval 都产生版本
-  3. agent/用户可在 `eval` 中调用 `snapshot(note?)` 手动打完整检查点
-- 快照写入与 `current_revision`/`working_source` 更新在同一 SQLite 事务中；`runtime_state` 保存也是独立事务
-- 默认保留最近 100 个快照，超出时只裁剪旧快照行，始终保留当前快照
-
-**回滚与状态分离。**
-- `appVersions()` 返回快照列表（revision = 快照号，含 at/note/current/definitions 数量）
-- `await rollbackApp(revision?)` 从 `snapshots` 表读取目标完整源码快照，在当前全局作用域重新执行并移除不在目标快照中的定义；缺省回滚到上一快照；回滚本身不创建新快照
-- 回滚只恢复应用定义源码，**不修改 `state`**；`runtime_state` 表独立保存 `state`
-- 重启时从 `runtime.db` 加载 `meta.working_source`（崩溃恢复最新状态）、快照列表与 `runtime_state`；回滚/手动快照使用 `snapshots` 表源码
-- `state` 每 500ms 自动保存到 `runtime_state`，不写 working/快照
-- 被回滚移除的定义会从定义列表、源码视图和 working 中消失；由于顶层 `var/function` 全局属性不可配置，运行时把值置为 `undefined` 并作为墓碑屏蔽
-
-**为什么不用增量 changes / Function.toString：**
-- 快照行独立可读、可单独回滚；不依赖前序增量链，单个历史损坏不影响其他版本
-- TypeScript AST 提取原始声明能保留类型注解、泛型和注释；`Function.prototype.toString()` 会丢失这些信息
-
-系统会保护启动时已有的 Node/JS 标准全局（`process`、`fetch`、`console`、`Object` 等）和保留名 `state`、`__kernel`，禁止被重定义。
-
-## 关键约定与当前边界
-
-- 可变持久状态放 `state`；不要依赖闭包内部的隐藏局部变量（无法序列化）
-- 不要保存模块 namespace、socket、timer、native/bound 函数到全局定义或 `state`
-- 类的顶层声明请使用 `var Foo = class Foo { ... }`（顶层 `class` 声明不会成为 `globalThis` 属性）
-- 全局脚本共享同一 realm；没有隔离沙箱
-- 顶层 `let/const/class` 声明存在于 inspector REPL 的 global lexical 环境，不进入 `globalThis`，不会进入源码快照；需要持久化的定义请使用 `var` / `function`（类用 `var Foo = class Foo {}`）
-- 源码快照保存的是定义源码，不会快照任意全局可变对象状态；需要跨重启保留的可变数据放 `state`；`globalThis.__xxx` 是进程内临时句柄，不进入快照
-- 没有源码的全局定义（例如用 `Object.defineProperty` 动态创建，或未通过顶层声明的修改）会给出警告，不会进入源码快照
-- 顶层赋值语句会转换成 `var name = rhs;` 保存；保留变量已有的类型注解；函数外部闭包状态不会保留
-- 自定义 JSON 编解码器用于 `state`，支持常见数据结构；函数/Promise/native 对象无法保存会报错
+- 旧版打地鼠应用数据库已存档到 `archive/runtime-whack-a-mole-2026-12-27.db`
+- 当前 `workspace/runtime.db` 是从新 seed 开始真实对话使用的产物：
+  - 最初通过真实 agent 对话创建了计数器应用（`/apps/counter/`，含服务端持久化）和待办事项应用（`/apps/todos/`）
+  - 随后验证了删除应用（`removeDefs`）、组件热更新（改浅色主题 + 新增「+5」按钮）、重启恢复、Electron 中从聊天链接打开应用窗口并交互
+  - 最终只保留计数器应用（`/apps/counter/`），`state.counterValue` 等数据保留
 
 ## 目录
 
 | 路径 | 说明 |
 |---|---|
-| `src/kernel.ts` | 宿主内核：inspector `replMode` 全局执行、TS AST 源码捕获、SQLite 完整源码快照/working/独立 state、基线保护、动态 import 改写 |
-| `src/main.ts` | runtime 入口：加载/恢复 image，启动自动保存，调用运行时的 `main()` 或 `bridgeMain()` |
-| `seed/core.js` | 运行时内的核心定义：`eval/search/read` 工具、LLM 调用、agent 循环、REPL、IPC bridge |
-| `electron/` | Electron 主进程、preload、聊天界面（HTML/CSS/JS）；主进程管理 runtime 子进程与 IPC |
-| `scripts/build-runtime.mjs` | 把 `src/*.ts` 编译为 `dist/*.mjs` 供 Electron 子进程使用 |
-| `test/smoke.ts` | runtime 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、应用回滚、自动保存、跨进程恢复 |
-| `test/bridge.ts` | runtime IPC bridge 测试：mock LLM、工具事件、持久化、重启恢复 |
-| `test/electron-smoke.mjs` / `electron-hook.cjs` | Electron 端到端测试：启动窗口、发送消息、工具卡、截图、历史恢复 |
-| `workspace/runtime.db` | SQLite 持久化：`meta` + `snapshots`（完整 TS 源码快照）+ `runtime_state`，已忽略 |
-| `workspace/npm/` | `npm:` 导入的自动安装缓存，按包/版本隔离，已忽略 |
+| `src/kernel.ts` | 宿主内核：inspector 全局执行、通用 TS/TSX 转换、TS/TSX 源码快照、SQLite、模块解析 |
+| `src/main.ts` | runtime 入口：恢复/加载 seed，执行 `boot()`，再进入 REPL 或 IPC bridge |
+| `seed/core.tsx` | 运行时全部核心定义：工具/agent 循环 + Hono Web 运行时 + ChatApp + UnoCSS + 应用注册 |
+| `electron/main.cjs` | Electron 主进程：启动 runtime 子进程，加载运行时界面，管理本地应用窗口 |
+| `scripts/build-runtime.mjs` | 把 `src/*.ts` 编译为 `dist/*.mjs` |
+| `test/smoke.ts` | kernel 冒烟测试：全局定义、TSX 转换与快照保留、回滚、自动保存、跨进程恢复 |
+| `test/bridge.ts` | IPC bridge 测试：mock LLM、工具事件、持久化、重启恢复 |
+| `test/web.ts` | Web 运行时测试：聊天 UI、统一 Hono app、客户端 JSX 编译、UnoCSS、应用路由、重启恢复 |
+| `test/electron-smoke.mjs` / `electron-hook.cjs` | Electron 端到端测试 |
+| `archive/runtime-whack-a-mole-2026-12-27.db` | 旧版应用存档 |
+| `workspace/runtime.db` | 当前真实使用产生的 SQLite 数据（已忽略） |

@@ -38,10 +38,11 @@ module.exports = async function hook({ app, win }) {
           const el = document.querySelector('#input');
           el.value = '测试 Electron 会话';
           el.dispatchEvent(new Event('input', { bubbles: true }));
-          document.querySelector('#send').click();
           return true;
         })()
       `);
+      await waitFor(() => js('document.querySelector("#send")?.disabled === false'), 5000, 'send enabled');
+      await js('document.querySelector("#send").click(); true');
 
       await waitFor(
         () => js(`document.querySelector('#chat')?.textContent?.includes('electron done: 42') === true`),

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Kernel, decodeValue } from '../src/kernel.ts';
 
-const seedFile = fileURLToPath(new URL('../seed/core.js', import.meta.url));
+const seedFile = fileURLToPath(new URL('../seed/core.tsx', import.meta.url));
 const phase = process.env.SMOKE_PHASE;
 
 if (!phase) {
@@ -96,10 +96,20 @@ var typedConfig: { label: string } = { label: 'v1' };`);
     db.close();
   }
 
+  // 通用 TSX：执行转换、快照保留 TSX 原文、服务端渲染
+  const jsxOut = await kernel.run(
+    `var JsxCard = (props: { label: string }) => <div class="p-2">{props.label}</div>; JsxCard({ label: "tsx" })`,
+  );
+  assert.equal(jsxOut.tag, 'div');
+  assert.equal(jsxOut.props.class, 'p-2');
+  assert.ok(kernel.sourceView().includes('<div class="p-2">{props.label}</div>'));
+  const jsxSsr = String(await kernel.run(`renderPage('T', <JsxCard label="ssr" />)`));
+  assert.ok(jsxSsr.includes('<div class="p-2">ssr</div>'));
+
   const search = String(await kernel.run('searchTool({ pattern: "function add", context: 0 })'));
   assert.ok(search.includes('function add'));
   const read = String(await kernel.run('readTool({ start_line: 1, end_line: 3 })'));
-  assert.ok(read.includes('| function'));
+  assert.match(read, /\d+\| /);
 
   assert.equal(await kernel.run('state.answer = 42; state.nested = { arr: [1, 2] }; state.answer'), 42);
   assert.equal(await kernel.run('state.nested.arr.push(3); state.nested.arr.length'), 3);
@@ -193,6 +203,9 @@ var typedConfig: { label: string } = { label: 'v1' };`);
   assert.equal(typeof globalThis.evalTool, 'function');
   assert.ok(kernel.snapshotSource().includes('/** typed helper */'));
   assert.ok(kernel.sourceView().includes('/** typed helper */'));
+  assert.ok(kernel.sourceView().includes('<div class="p-2">{props.label}</div>'));
+  const jsxRestored = String(await kernel.run(`renderPage('T', <JsxCard label="restore" />)`));
+  assert.ok(jsxRestored.includes('<div class="p-2">restore</div>'));
   assert.ok(kernel.sourceView().includes('function typedAdd(a: number, b: number): { sum: number }'));
   assert.ok(kernel.sourceView().includes('var typedConfig: { label: string }'));
   assert.equal(await kernel.run('add(3, 4)'), 12);

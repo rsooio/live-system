@@ -73,6 +73,7 @@ function spawnRuntime(): ChildHandle {
       ...process.env,
       LIVE_IPC: '1',
       LIVE_DATA_DIR: dataDir,
+      LIVE_PORT: '0',
       DEEPSEEK_ENDPOINT: endpoint,
       DEEPSEEK_API_KEY: 'test-key',
       DEEPSEEK_MODEL: 'mock-model',

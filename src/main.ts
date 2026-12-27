@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Kernel } from './kernel.ts';
 
-const seedFile = fileURLToPath(new URL('../seed/core.js', import.meta.url));
+const seedFile = fileURLToPath(new URL('../seed/core.tsx', import.meta.url));
 const dataDir = process.env.LIVE_DATA_DIR || path.join(process.cwd(), 'workspace');
 
 const kernel = new Kernel({ dir: dataDir });

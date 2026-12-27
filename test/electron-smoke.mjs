@@ -75,6 +75,7 @@ async function runElectron(phase) {
       env: {
         ...process.env,
         LIVE_DATA_DIR: dataDir,
+        LIVE_PORT: '0',
         LIVE_ELECTRON_TEST_HOOK: hookPath,
         LIVE_SMOKE_PHASE: phase,
         LIVE_SMOKE_RESULT: resultPath,

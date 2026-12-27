@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
 import ts from 'typescript';
 import * as inspector from 'node:inspector';
@@ -139,6 +139,35 @@ interface ParsedDefinitionSources {
   assignments: Array<{ name: string; rhs: string }>;
 }
 
+interface ParsedSource {
+  sf: ts.SourceFile;
+  tsx: boolean;
+}
+
+function hasJsxNode(sf: ts.SourceFile): boolean {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (found) return;
+    if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+/** 识别 TSX：TS 解析失败且 TSX 解析出 JSX 节点时按 TSX 处理。 */
+function parseSource(code: string, fileNameBase: string): ParsedSource {
+  const tsSf = ts.createSourceFile(`${fileNameBase}.ts`, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const tsErrors = ((tsSf as any).parseDiagnostics?.length ?? 0) as number;
+  if (!tsErrors) return { sf: tsSf, tsx: false };
+  const tsxSf = ts.createSourceFile(`${fileNameBase}.tsx`, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  if (hasJsxNode(tsxSf)) return { sf: tsxSf, tsx: true };
+  return { sf: tsSf, tsx: false };
+}
+
 function leadingComments(raw: string, sf: ts.SourceFile, node: ts.Node): string {
   const ranges = ts.getLeadingCommentRanges(raw, node.getFullStart()) || [];
   return ranges.map((r) => raw.slice(r.pos, r.end)).join('\n');
@@ -152,7 +181,7 @@ function withComments(comments: string, text: string): string {
 
 /** 用 TypeScript AST 提取顶层定义源码：保留类型注解、注释和原始格式。 */
 function parseDefinitionSources(code: string): ParsedDefinitionSources {
-  const sf = ts.createSourceFile('defs.ts', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const { sf } = parseSource(code, 'defs');
   const declarations: Array<{ name: string; source: string }> = [];
   const assignments: Array<{ name: string; rhs: string }> = [];
 
@@ -204,7 +233,7 @@ function parseDefinitionSources(code: string): ParsedDefinitionSources {
 function mergeAssignmentSource(oldSource: string | undefined, name: string, rhs: string): string {
   if (oldSource) {
     try {
-      const sf = ts.createSourceFile('old.ts', oldSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      const { sf } = parseSource(oldSource, 'old');
       const stmt = sf.statements[0];
       if (stmt && ts.isVariableStatement(stmt)) {
         const decl = stmt.declarationList.declarations[0];
@@ -424,10 +453,22 @@ export class Kernel {
   private readonly objectGroup = `live-runtime-${Math.random().toString(36).slice(2)}`;
   private readonly stashGroup = `live-runtime-stash-${Math.random().toString(36).slice(2)}`;
   private readonly requireFromCwd = createRequire(path.join(process.cwd(), '__live_runtime__.cjs'));
+  private readonly requireFromRoot: ReturnType<typeof createRequire>;
+  private readonly jsxFactory: string;
+  private readonly jsxFragmentFactory: string;
   private readonly npmInstalls = new Map<string, Promise<void>>();
   private readonly historyLimit = 100;
 
-  constructor(opts: { dir: string; state?: Record<string, any> }) {
+  constructor(opts: {
+    dir: string;
+    state?: Record<string, any>;
+    jsxFactory?: string;
+    jsxFragmentFactory?: string;
+  }) {
+    this.jsxFactory = opts.jsxFactory ?? 'jsx';
+    this.jsxFragmentFactory = opts.jsxFragmentFactory ?? 'Fragment';
+    const runtimeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    this.requireFromRoot = createRequire(path.join(runtimeRoot, 'package.json'));
     this.dataDir = path.resolve(opts.dir);
     this.dbPath = path.join(this.dataDir, 'runtime.db');
     mkdirSync(this.dataDir, { recursive: true });
@@ -571,8 +612,7 @@ export class Kernel {
     }
 
     try {
-      let js = stripTypeScriptTypes(code, { mode: 'strip' });
-      js = rewriteDynamicImports(js);
+      const js = this.compileCode(code);
       const response = await this.post('Runtime.evaluate', {
         expression: `${js}\n//# sourceURL=live-runtime.js`,
         replMode: true,
@@ -618,6 +658,51 @@ export class Kernel {
     return value;
   }
 
+  private compileCode(code: string, opts: { rewriteImports?: boolean } = {}): string {
+    const { tsx } = parseSource(code, 'defs');
+    let js: string;
+    if (tsx) {
+      const out = ts.transpileModule(code, {
+        fileName: 'defs.tsx',
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+          jsx: ts.JsxEmit.React,
+          jsxFactory: this.jsxFactory,
+          jsxFragmentFactory: this.jsxFragmentFactory,
+        },
+      });
+      js = out.outputText;
+    } else {
+      js = stripTypeScriptTypes(code, { mode: 'strip' });
+    }
+    return opts.rewriteImports === false ? js : rewriteDynamicImports(js);
+  }
+
+  /** 通用 TS/TSX 转换：去掉类型并转换 JSX，不执行代码。 */
+  transform(code: string): string {
+    return this.compileCode(code, { rewriteImports: false });
+  }
+
+  /** 取某个顶层定义的原始 TS/TSX 源码。 */
+  definitionSource(name: string): string | undefined {
+    return this.sources.get(name);
+  }
+
+  /** 解析模块说明符对应的文件路径（供运行时提供静态资源等使用）。 */
+  resolveModulePath(specifier: string): string {
+    const target = String(specifier);
+    if (target.startsWith('node:')) throw new Error('Node 内置模块没有文件路径: ' + target);
+    for (const require of [this.requireFromCwd, this.requireFromRoot]) {
+      try {
+        return require.resolve(target);
+      } catch {
+        /* try next */
+      }
+    }
+    throw new Error('无法解析模块: ' + target);
+  }
+
   /** 运行时动态 import 的解析入口（由代码里的 import(...) 改写而来）。 */
   async importModule(specifier: string, attributes?: Record<string, string>): Promise<any> {
     let target = String(specifier);
@@ -628,7 +713,11 @@ export class Kernel {
       try {
         target = this.requireFromCwd.resolve(target);
       } catch {
-        /* 留给 import 自己解析 */
+        try {
+          target = this.requireFromRoot.resolve(target);
+        } catch {
+          /* 留给 import 自己解析 */
+        }
       }
     }
     if (target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target)) {
