@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>live runtime</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="mark">λ</span>
+          <div class="brand-text">
+            <div class="title">live runtime</div>
+            <div class="status" id="status"><span class="dot" id="status-dot"></span><span id="status-text">连接中…</span></div>
+          </div>
+        </div>
+      </header>
+
+      <main id="chat" class="chat" aria-live="polite">
+        <div class="empty" id="empty">
+          <div class="empty-title">live runtime</div>
+          <div class="empty-sub">输入任何需求。agent 直接在当前运行时里定义、测试并保存能力。</div>
+        </div>
+      </main>
+
+      <footer class="composer-wrap">
+        <div class="composer">
+          <textarea
+            id="input"
+            rows="1"
+            placeholder="要求任何功能…（Enter 发送，Shift+Enter 换行）"
+            spellcheck="false"
+          ></textarea>
+          <button id="send" class="send" type="button" disabled>发送</button>
+        </div>
+        <div class="hint">核心工具：eval / search / read · 代码与 state 由运行时自动持久化</div>
+      </footer>
+    </div>
+    <script src="renderer.js"></script>
+  </body>
+</html>

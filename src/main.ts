@@ -21,14 +21,15 @@ process.on('exit', () => kernel.save());
 process.on('SIGINT', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));
 
-if (typeof (globalThis as any).main === 'function') {
+const entry = process.env.LIVE_IPC === '1' ? 'bridgeMain' : 'main';
+if (typeof (globalThis as any)[entry] === 'function') {
   try {
-    await kernel.run('main()', { capture: false, save: false });
+    await kernel.run(`${entry}()`, { capture: false, save: false });
   } catch (error) {
     console.error('Error:', (error as Error)?.message ?? error);
   }
 } else {
-  console.log('runtime ready (no main() defined)');
+  console.log(`runtime ready (no ${entry}() defined)`);
 }
 kernel.capture();
 kernel.save();

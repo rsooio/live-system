@@ -117,7 +117,7 @@ if (!phase) {
 
   assert.ok(existsSync(imagePath));
   const rawImage = JSON.parse(readFileSync(imagePath, 'utf8'));
-  assert.equal(rawImage.version, 2);
+  assert.equal(rawImage.version, 3);
   assert.equal(typeof rawImage.runtime.state, 'string');
   assert.ok(Array.isArray(rawImage.app.definitions));
   assert.ok(Array.isArray(rawImage.history));

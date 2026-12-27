@@ -5,7 +5,15 @@
   "type": "module",
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning src/main.ts",
-    "test": "node --disable-warning=ExperimentalWarning test/smoke.ts",
+    "play": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "build": "node scripts/build-runtime.mjs",
+    "app": "npm run build && electron .",
+    "test": "node --disable-warning=ExperimentalWarning test/smoke.ts && node --disable-warning=ExperimentalWarning test/bridge.ts",
+    "test:electron": "npm run build && node --disable-warning=ExperimentalWarning test/electron-smoke.mjs",
     "reset": "rm -rf workspace"
-  }
+  },
+  "devDependencies": {
+    "electron": "^44.4.3"
+  },
+  "main": "electron/main.cjs"
 }

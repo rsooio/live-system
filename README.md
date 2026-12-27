@@ -11,14 +11,34 @@
 
 ## 运行
 
+### 桌面应用（Electron）
+
 ```bash
 cd /home/rs/live-system
+npm install
+export DEEPSEEK_API_KEY=sk-...
+npm run app
+```
+
+`npm run app` 会先把 runtime 编译到 `dist/`，再启动 Electron 窗口。
+窗口只负责聊天界面；runtime 运行在独立子进程中，通过 IPC 通信，包含持久作用域、工具和 agent 循环。
+
+- 开发模式下 image 默认在 `workspace/image.json`（与 CLI 共用）
+- 打包后的应用 image 在 Electron `userData/workspace/image.json`
+- `npm run build` 只编译 runtime
+- `npm run test:electron` 运行 Electron 端到端冒烟测试（xvfb / 无头 Linux 可用）
+- `npm run reset` 删除 `workspace/`
+- 新会话、工具调用卡片、历史恢复、应用自动持久化都在 UI 中直接可见
+
+### 命令行 REPL
+
+```bash
 export DEEPSEEK_API_KEY=sk-...
 npm run play
 ```
 
 启动后进入 REPL，直接输入任务即可。运行时数据保存在 `workspace/image.json`，重启自动恢复。
-`npm test` 运行冒烟测试，`npm run reset` 删除 `workspace/`。
+`npm test` 运行 runtime + IPC bridge 冒烟测试。
 
 环境变量：
 
@@ -42,7 +62,7 @@ globalThis（唯一持久作用域）
 ├── tools                     ← 暴露给 LLM 的 3 个工具 schema
 └── complete / invoke / ask / main ...（agent 循环与 REPL）
 
-workspace/image.json（version 2）
+workspace/image.json（version 3）
 ├── runtime.state           ← 运行时状态，独立持久化，不属于应用版本
 ├── app                     ← 当前应用版本：{ revision, at, definitions }
 └── history[]               ← 应用定义版本快照列表（不包含 state）
@@ -75,7 +95,7 @@ workspace/image.json（version 2）
 每次 `kernel.run()` 结束后系统自动扫描 `globalThis`：
 
 - 函数/类表达式：用 `Function.prototype.toString()` 保存源码，恢复时重新定义
-- 其他全局数据：用 `v8.serialize()` 保存值快照
+- 其他全局数据：用稳定的 JSON 自定义编解码器保存值快照（支持 undefined/NaN/BigInt/Date/RegExp/Map/Set/Buffer/循环引用等；跨 Node/Electron 版本可读）
 - `import("node:...")` / `import("npm:...")` 的模块 namespace：记录为 `kind: "import"`，恢复时重新导入
 - 应用定义内容变化时自动追加一个新应用版本到 `history`；`state` 变化只更新 `runtime.state`，不产生新的应用版本
 - 运行时可以调用 `appVersions()` 查看应用版本，调用 `await rollbackApp(revision?)` 回滚应用定义（缺省回滚到上一版）
@@ -95,15 +115,19 @@ workspace/image.json（version 2）
 - 全局脚本共享同一 realm；没有隔离沙箱
 - 顶层 `let/const/class` 声明存在于 inspector REPL 的 global lexical 环境，不进入 `globalThis`，因此不会被自动写入 image；需要持久化的定义请使用 `var` / `function`
 - 函数源码恢复依赖 `Function.prototype.toString()`；外部闭包状态不会保留
-- 目前 `v8.serialize()` 仅支持可结构化克隆的数据；函数、Promise、native 对象会保存失败并给出警告
+- 自定义 JSON 编解码器支持常见数据结构；函数、Promise、native 对象无法保存会给出警告；旧版 v1/v2 image 会尝试用 v8 反序列化后迁移
 
 ## 目录
 
 | 路径 | 说明 |
 |---|---|
 | `src/kernel.ts` | 宿主内核：inspector `replMode` 全局执行、定义捕获、image 读写、自动保存、基线保护、动态 import 改写 |
-| `src/main.ts` | 入口：加载/恢复 image，启动自动保存，调用运行时的 `main()` |
-| `seed/core.js` | 运行时内的核心定义：`eval/search/read` 工具、LLM 调用、agent 循环、REPL |
-| `test/smoke.ts` | 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、应用回滚、自动保存、跨进程恢复 |
+| `src/main.ts` | runtime 入口：加载/恢复 image，启动自动保存，调用运行时的 `main()` 或 `bridgeMain()` |
+| `seed/core.js` | 运行时内的核心定义：`eval/search/read` 工具、LLM 调用、agent 循环、REPL、IPC bridge |
+| `electron/` | Electron 主进程、preload、聊天界面（HTML/CSS/JS）；主进程管理 runtime 子进程与 IPC |
+| `scripts/build-runtime.mjs` | 把 `src/*.ts` 编译为 `dist/*.mjs` 供 Electron 子进程使用 |
+| `test/smoke.ts` | runtime 冒烟测试：全局 `var` 更新、闭包可见性、eval 工具、应用回滚、自动保存、跨进程恢复 |
+| `test/bridge.ts` | runtime IPC bridge 测试：mock LLM、工具事件、持久化、重启恢复 |
+| `test/electron-smoke.mjs` / `electron-hook.cjs` | Electron 端到端测试：启动窗口、发送消息、工具卡、截图、历史恢复 |
 | `workspace/image.json` | 自动生成的运行时 image（runtime.state + app + history），已忽略 |
 | `workspace/npm/` | `npm:` 导入的自动安装缓存，按包/版本隔离，已忽略 |

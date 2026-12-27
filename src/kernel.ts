@@ -36,13 +36,153 @@ interface AppSnapshot {
 }
 
 interface Image {
-  version: 2;
+  version: 3;
   savedAt: string;
   runtime: {
     state: string;
   };
   app: AppSnapshot;
   history: AppSnapshot[];
+}
+
+/** 稳定的 JSON 编解码器：不依赖 V8 内部序列化版本，跨 Node/Electron 版本可读。 */
+export function encodeValue(value: unknown): string {
+  const seen = new Map<object, number>();
+  let nextId = 1;
+  const enc = (v: any): any => {
+    if (v === null || typeof v === 'boolean' || typeof v === 'string') return v;
+    if (typeof v === 'number') {
+      if (Number.isFinite(v) && !Object.is(v, -0)) return v;
+      if (Number.isNaN(v)) return { $t: 'number', v: 'NaN' };
+      if (v === Infinity) return { $t: 'number', v: 'Infinity' };
+      if (v === -Infinity) return { $t: 'number', v: '-Infinity' };
+      return { $t: 'number', v: '-0' };
+    }
+    if (v === undefined) return { $t: 'undefined' };
+    if (typeof v === 'bigint') return { $t: 'bigint', v: v.toString() };
+    if (typeof v === 'function') throw new Error('function could not be cloned');
+    if (typeof v === 'symbol') throw new Error('symbol could not be cloned');
+    if (typeof v !== 'object') throw new Error('unsupported value');
+    if (seen.has(v)) return { $t: 'ref', id: seen.get(v) };
+    const id = nextId++;
+    seen.set(v, id);
+    if (Array.isArray(v)) return { $t: 'array', id, v: v.map(enc) };
+    if (v instanceof Date) return { $t: 'date', id, v: v.toISOString() };
+    if (v instanceof RegExp) return { $t: 'regexp', id, source: v.source, flags: v.flags };
+    if (v instanceof Map) return { $t: 'map', id, v: [...v.entries()].map(([k, val]) => [enc(k), enc(val)]) };
+    if (v instanceof Set) return { $t: 'set', id, v: [...v].map(enc) };
+    if (Buffer.isBuffer(v)) return { $t: 'buffer', id, v: v.toString('base64') };
+    if (ArrayBuffer.isView(v)) {
+      const name = v.constructor && v.constructor.name;
+      if (name !== 'Uint8Array') throw new Error(`${name} could not be cloned`);
+      return { $t: 'typed', id, type: name, v: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') };
+    }
+    const proto = Object.getPrototypeOf(v);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`${(v.constructor && v.constructor.name) || 'object'} could not be cloned`);
+    }
+    const entries = Object.entries(v).map(([k, val]) => [k, enc(val)]);
+    return { $t: 'object', id, v: entries };
+  };
+  return JSON.stringify(enc(value));
+}
+
+export function decodeValue(text: string): any {
+  const root = JSON.parse(text);
+  const refs = new Map<number, any>();
+  const dec = (node: any): any => {
+    if (node === null || typeof node !== 'object') return node;
+    if (!node.$t) return node;
+    switch (node.$t) {
+      case 'undefined':
+        return undefined;
+      case 'number':
+        if (node.v === 'NaN') return NaN;
+        if (node.v === 'Infinity') return Infinity;
+        if (node.v === '-Infinity') return -Infinity;
+        if (node.v === '-0') return -0;
+        return Number(node.v);
+      case 'bigint':
+        return BigInt(node.v);
+      case 'ref': {
+        if (!refs.has(node.id)) throw new Error('invalid reference');
+        return refs.get(node.id);
+      }
+      case 'array': {
+        const arr: any[] = [];
+        refs.set(node.id, arr);
+        for (const item of node.v) arr.push(dec(item));
+        return arr;
+      }
+      case 'object': {
+        const obj: Record<string, any> = {};
+        refs.set(node.id, obj);
+        for (const [k, val] of node.v) obj[k] = dec(val);
+        return obj;
+      }
+      case 'date': {
+        const d = new Date(node.v);
+        refs.set(node.id, d);
+        return d;
+      }
+      case 'regexp': {
+        const r = new RegExp(node.source, node.flags);
+        refs.set(node.id, r);
+        return r;
+      }
+      case 'map': {
+        const m = new Map();
+        refs.set(node.id, m);
+        for (const [k, val] of node.v) m.set(dec(k), dec(val));
+        return m;
+      }
+      case 'set': {
+        const set = new Set();
+        refs.set(node.id, set);
+        for (const val of node.v) set.add(dec(val));
+        return set;
+      }
+      case 'buffer': {
+        const b = Buffer.from(node.v, 'base64');
+        refs.set(node.id, b);
+        return b;
+      }
+      case 'typed': {
+        const bytes = Buffer.from(node.v, 'base64');
+        let val: any;
+        if (node.type === 'Buffer') val = bytes;
+        else if (node.type === 'Uint8Array') val = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        else throw new Error(`unsupported typed array: ${node.type}`);
+        refs.set(node.id, val);
+        return val;
+      }
+      default:
+        throw new Error(`unsupported encoded type: ${node.$t}`);
+    }
+  };
+  return dec(root);
+}
+
+function convertLegacyDataDefs(defs: any[]): Def[] {
+  return defs.map((def) => {
+    if (def && def.kind === 'data' && typeof def.value === 'string') {
+      try {
+        const value = v8.deserialize(Buffer.from(def.value, 'base64'));
+        return { name: def.name, kind: 'data', value: encodeValue(value) } as DataDef;
+      } catch {
+        return def as Def;
+      }
+    }
+    return def as Def;
+  });
+}
+
+function decodeLegacyState(state: string): string {
+  try {
+    return encodeValue(v8.deserialize(Buffer.from(state, 'base64')));
+  } catch {
+    return state;
+  }
 }
 
 function fingerprintDefs(defs: Def[]): string {
@@ -516,9 +656,34 @@ export class Kernel {
     let image: Image;
     if (raw?.version === 1 && Array.isArray(raw.definitions)) {
       const at = String(raw.savedAt ?? new Date().toISOString());
-      const snap: AppSnapshot = { revision: 1, at, definitions: raw.definitions };
-      image = { version: 2, savedAt: at, runtime: { state: raw.state }, app: snap, history: [snap] };
+      const defs = convertLegacyDataDefs(raw.definitions);
+      const snap: AppSnapshot = { revision: 1, at, definitions: defs };
+      image = {
+        version: 3,
+        savedAt: at,
+        runtime: { state: decodeLegacyState(raw.state) },
+        app: snap,
+        history: [snap],
+      };
     } else if (raw?.version === 2 && raw.runtime && raw.app && Array.isArray(raw.app.definitions) && Array.isArray(raw.history)) {
+      const history = raw.history.map((snap: any) => ({
+        revision: snap.revision,
+        at: snap.at,
+        definitions: convertLegacyDataDefs(snap.definitions || []),
+      }));
+      const appSnap = history.find((s: any) => s.revision === raw.app.revision) || {
+        revision: raw.app.revision,
+        at: raw.app.at,
+        definitions: convertLegacyDataDefs(raw.app.definitions),
+      };
+      image = {
+        version: 3,
+        savedAt: String(raw.savedAt ?? new Date().toISOString()),
+        runtime: { state: decodeLegacyState(raw.runtime.state) },
+        app: appSnap,
+        history,
+      };
+    } else if (raw?.version === 3 && raw.runtime && raw.app && Array.isArray(raw.app.definitions) && Array.isArray(raw.history)) {
       image = raw as Image;
     } else {
       throw new Error('不支持的 image 格式');
@@ -528,7 +693,7 @@ export class Kernel {
     this.removed.clear();
     await this.applyDefinitions(image.app.definitions);
 
-    const restoredState = v8.deserialize(Buffer.from(image.runtime.state, 'base64')) as Record<string, any>;
+    const restoredState = decodeValue(image.runtime.state) as Record<string, any>;
     for (const key of Object.keys(this.state)) delete this.state[key];
     if (restoredState && typeof restoredState === 'object') Object.assign(this.state, restoredState);
 
@@ -564,7 +729,7 @@ export class Kernel {
         const value = await this.importModule(def.specifier, def.attributes);
         (globalThis as any)[def.name] = value;
       } else {
-        const value = v8.deserialize(Buffer.from(def.value, 'base64'));
+        const value = decodeValue(def.value);
         (globalThis as any)[def.name] = value;
       }
     }
@@ -656,14 +821,13 @@ export class Kernel {
           const existing = this.definitions.get(name);
           if (existing && existing.kind === 'data') {
             try {
-              const prevValue = v8.deserialize(Buffer.from(existing.value, 'base64'));
+              const prevValue = decodeValue(existing.value);
               if (isDeepStrictEqual(prevValue, value)) continue;
             } catch {
               /* reserialize */
             }
           }
-          const buf = v8.serialize(value);
-          this.definitions.set(name, { name, kind: 'data', value: buf.toString('base64') });
+          this.definitions.set(name, { name, kind: 'data', value: encodeValue(value) });
         }
       } catch (error: any) {
         this.warn(name, `无法序列化: ${error?.message ?? error}`);
@@ -687,7 +851,7 @@ export class Kernel {
       } else {
         let display = '<data>';
         try {
-          const value = v8.deserialize(Buffer.from(def.value, 'base64'));
+          const value = decodeValue(def.value);
           display = JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v)) ?? 'undefined';
         } catch {
           /* keep placeholder */
@@ -706,7 +870,7 @@ export class Kernel {
   /** 原子写入 image：应用定义变更追加版本，state 单独保存、不进入应用版本。 */
   save(): boolean {
     try {
-      const stateBuf = v8.serialize(this.state);
+      const encodedState = encodeValue(this.state);
       const now = new Date().toISOString();
       const defs = [...this.definitions.values()];
       const fp = fingerprintDefs(defs);
@@ -731,9 +895,9 @@ export class Kernel {
       }
 
       const image: Image = {
-        version: 2,
+        version: 3,
         savedAt: now,
-        runtime: { state: stateBuf.toString('base64') },
+        runtime: { state: encodedState },
         app: current,
         history: this.appHistory,
       };

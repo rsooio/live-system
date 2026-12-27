@@ -213,7 +213,16 @@ async function invoke(name, rawArgs) {
   }
 }
 
-async function ask(input) {
+async function ask(input, options) {
+  const onEvent = options && typeof options.onEvent === 'function' ? options.onEvent : null;
+  const emit = (event) => {
+    if (!onEvent) return;
+    try {
+      onEvent(event);
+    } catch {
+      /* 监听者错误不影响对话 */
+    }
+  };
   if (!state.messages) state.messages = [];
   const messages = state.messages;
   const system = { role: 'system', content: getSystemPrompt() };
@@ -226,24 +235,30 @@ async function ask(input) {
       const assistant = { role: 'assistant', content: message.content || '' };
       if (message.tool_calls && message.tool_calls.length) assistant.tool_calls = message.tool_calls;
       messages.push(assistant);
-      if (message.content) console.log('\nassistant> ' + message.content);
+      if (message.content) {
+        console.log('\nassistant> ' + message.content);
+        emit({ type: 'assistant', text: String(message.content) });
+      }
       if (!message.tool_calls || !message.tool_calls.length) return message.content || '';
       for (const call of message.tool_calls) {
         const name = call && call.function && call.function.name ? call.function.name : 'unknown';
         const args = String(call && call.function && call.function.arguments ? call.function.arguments : '{}');
         console.log(`  -> ${name} ${args.slice(0, 240)}`);
+        emit({ type: 'tool_call', name, args });
         let result;
         try {
           result = String(await invoke(name, args));
         } catch (error) {
           result = 'tool error: ' + (error && error.message ? error.message : error);
         }
+        emit({ type: 'tool_result', name, text: result });
         messages.push({ role: 'tool', tool_call_id: call.id, content: result });
       }
     }
   } catch (error) {
     const msg = error && error.message ? error.message : String(error);
     console.error('\nError: ' + msg);
+    emit({ type: 'error', text: msg });
     return 'Error: ' + msg;
   }
 }
@@ -274,4 +289,55 @@ async function main() {
   } finally {
     rl.close();
   }
+}
+
+function bridgeMain() {
+  const send = (payload) => {
+    try {
+      if (typeof process.send === 'function') process.send(payload);
+    } catch {
+      /* ignore */
+    }
+  };
+  const history = () => {
+    const list = Array.isArray(state.messages) ? state.messages : [];
+    const out = [];
+    for (const m of list) {
+      if (!m) continue;
+      if (m.role === 'user') {
+        out.push({ role: 'user', content: typeof m.content === 'string' ? m.content : serialize(m.content) });
+      } else if (m.role === 'assistant' && m.content) {
+        out.push({ role: 'assistant', content: String(m.content) });
+      }
+    }
+    return out;
+  };
+  let chain = Promise.resolve();
+  process.on('message', (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    const id = msg.id;
+    if (msg.type === 'ask') {
+      chain = chain
+        .then(async () => {
+          const result = await ask(String(msg.input == null ? '' : msg.input), {
+            onEvent: (event) => send({ id, type: 'event', event }),
+          });
+          send({ id, type: 'result', text: String(result) });
+        })
+        .catch((error) => {
+          send({ id, type: 'error', error: String(error && error.message ? error.message : error) });
+        });
+    } else if (msg.type === 'history') {
+      send({ id, type: 'reply', data: history() });
+    } else if (msg.type === 'versions') {
+      send({ id, type: 'reply', data: appVersions() });
+    } else if (msg.type === 'rollback') {
+      rollbackApp(msg.revision)
+        .then((data) => send({ id, type: 'reply', data }))
+        .catch((error) => send({ id, type: 'error', error: String(error && error.message ? error.message : error) }));
+    } else if (msg.type === 'ping') {
+      send({ id, type: 'reply', data: 'pong' });
+    }
+  });
+  send({ type: 'ready', pid: process.pid });
 }
