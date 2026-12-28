@@ -33,6 +33,19 @@ module.exports = async function hook({ app, win }) {
     );
 
     if (phase === '1') {
+      await waitFor(() => js('document.querySelector("#api-key") !== null'), 10_000, 'api key panel');
+      await js(`
+        (() => {
+          const el = document.querySelector('#api-key');
+          el.value = 'sk-test-ui-key';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()
+      `);
+      await waitFor(() => js('document.querySelector("#save-key")?.disabled === false'), 5000, 'save key enabled');
+      await js('document.querySelector("#save-key").click(); true');
+      await waitFor(() => js('document.querySelector("#api-key") === null'), 8000, 'api key saved');
+
       await waitFor(
         () => js('document.body.innerText.includes("添加多对话功能") && document.body.innerText.includes("做一个扫雷游戏")'),
         10_000,
@@ -132,6 +145,7 @@ module.exports = async function hook({ app, win }) {
       ({
         messages: [...document.querySelectorAll('.msg')].map((el) => ({ cls: el.className, text: el.textContent })),
         starters: [...document.querySelectorAll('button')].map((b) => b.innerText),
+        apiKeyPanel: document.querySelector('#api-key') !== null,
         inputDisabled: document.querySelector('#input')?.disabled,
         sendDisabled: document.querySelector('#send')?.disabled
       })
@@ -141,6 +155,7 @@ module.exports = async function hook({ app, win }) {
       data.messages.length === 0 &&
       data.starters.some((t) => t.includes('添加多对话功能')) &&
       data.starters.some((t) => t.includes('做一个扫雷游戏')) &&
+      data.apiKeyPanel === false &&
       data.inputDisabled === false &&
       data.sendDisabled === true;
     if (shotPath) {

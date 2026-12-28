@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -103,7 +103,7 @@ function spawnRuntime(): RuntimeHandle {
       LIVE_PORT: '0',
       LIVE_IPC: '1',
       DEEPSEEK_ENDPOINT: endpoint,
-      DEEPSEEK_API_KEY: 'test-key',
+      DEEPSEEK_API_KEY: '',
       DEEPSEEK_MODEL: 'mock-model',
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -176,6 +176,18 @@ try {
   assert.equal(vendor.status, 200);
   assert.match(vendor.headers.get('content-type') || '', /javascript/);
 
+  // 未配置 API Key 时首页可填写并保存到数据目录
+  assert.deepEqual(await (await fetch(url + '/__live/api/config')).json(), { hasKey: false });
+  const savedKey = await fetch(url + '/__live/api/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ apiKey: 'sk-test-saved' }),
+  });
+  assert.equal(savedKey.status, 200);
+  assert.deepEqual(await savedKey.json(), { hasKey: true });
+  assert.equal(readFileSync(path.join(tempDir, 'api-key.txt'), 'utf8'), 'sk-test-saved');
+  assert.deepEqual(await (await fetch(url + '/__live/api/config')).json(), { hasKey: true });
+
   const stream = await postChat(url, '创建 web-counter');
   assert.ok(stream.includes('"type":"tool_call"'));
   assert.ok(stream.includes('web counter created'));
@@ -219,6 +231,7 @@ try {
   const runtime2 = spawnRuntime();
   const ready2 = await runtime2.ready;
   assert.equal(llmCalls, 6, '重启后不再调用 LLM');
+  assert.deepEqual(await (await fetch(ready2.url + '/__live/api/config')).json(), { hasKey: true });
   assert.equal((await fetch(ready2.url + '/apps/web-counter/')).status, 404);
   assert.equal((await fetch(ready2.url + '/apps/second/')).status, 200);
   const clientJs2 = await (await fetch(ready2.url + '/__live/client/second.js')).text();

@@ -82,7 +82,7 @@ async function runElectron(phase) {
         LIVE_SMOKE_SHOT: shotPath,
         LIVE_NO_SANDBOX: '1',
         DEEPSEEK_ENDPOINT: endpoint,
-        DEEPSEEK_API_KEY: 'test-key',
+        DEEPSEEK_API_KEY: '',
         DEEPSEEK_MODEL: 'mock-model',
       },
       stdio: 'inherit',

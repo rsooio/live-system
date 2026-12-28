@@ -341,6 +341,10 @@ function ChatApp() {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [hasKey, setHasKey] = useState(null);
+  const [keyInput, setKeyInput] = useState('');
+  const [keyError, setKeyError] = useState('');
+  const [savingKey, setSavingKey] = useState(false);
 
   const starters = [
     {
@@ -348,14 +352,14 @@ function ChatApp() {
       title: '添加多对话功能',
       hint: '保存并切换多个对话',
       prompt:
-        '请为当前对话界面添加多对话功能：打开时显示首页，可以随时开始新对话；点击“新对话”回到首页。每次对话都会自动保存，可以在历史对话之间切换并继续之前的话题。界面保持现在的浅色简洁风格。',
+        '请为当前对话界面添加多对话功能：每次打开应用先显示首页，首页列出历史对话；点击“新对话”清空当前内容并回到首页，在首页发送消息会开始一个新对话。每次对话都会自动保存，点击历史对话可以在不同对话之间切换并继续之前的话题。界面保持现在的浅色简洁风格。',
     },
     {
       icon: 'i-lucide-sparkles',
       title: '丰富 Agent 能力',
       hint: '联网搜索、文件和图片、语音输入',
       prompt:
-        '请丰富 Agent 和对话框的能力：让 Agent 可以联网搜索最新信息，可以读取我上传的文件和图片，并支持语音输入；对话框里提供对应的上传和语音按钮，回答中能清楚展示搜索结果、文件和图片。保持界面简洁易懂。',
+        '请为 Agent 接入 DeepSeek 提供的联网搜索、文件和图片、语音输入能力，并完善对话框，让这些能力可以直接使用。',
     },
     {
       icon: 'i-lucide-list-todo',
@@ -440,6 +444,21 @@ function ChatApp() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    fetch('/__live/api/config')
+      .then((res) => res.json())
+      .then((data) => {
+        if (!cancelled) setHasKey(!!(data && data.hasKey));
+      })
+      .catch(() => {
+        if (!cancelled) setHasKey(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     const el = document.getElementById('chat');
     if (el) el.scrollTop = el.scrollHeight;
   }, [items, busy]);
@@ -450,6 +469,28 @@ function ChatApp() {
     el.style.height = 'auto';
     el.style.height = Math.min(200, Math.max(24, el.scrollHeight)) + 'px';
   }, [input, items.length]);
+
+  async function saveKey() {
+    const value = keyInput.trim();
+    if (!value || savingKey) return;
+    setSavingKey(true);
+    setKeyError('');
+    try {
+      const res = await fetch('/__live/api/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apiKey: value }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data && data.error ? data.error : '保存失败');
+      setHasKey(true);
+      setKeyInput('');
+    } catch (error) {
+      setKeyError(String(error && error.message ? error.message : error));
+    } finally {
+      setSavingKey(false);
+    }
+  }
 
   async function sendMessage() {
     const text = input.trim();
@@ -586,6 +627,39 @@ function ChatApp() {
             <div class="grid h-12 w-12 place-items-center rounded-2xl bg-slate-900 text-2xl font-bold text-white">λ</div>
           </div>
           {composer}
+          {hasKey === false ? (
+            <div class="mt-4 rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-sm">
+              <div class="text-sm font-medium text-slate-800">配置 DeepSeek API Key</div>
+              <div class="mt-1 text-xs text-slate-400">填写后保存在本机，之后启动无需再填。</div>
+              <div class="mt-3 flex gap-2">
+                <input
+                  id="api-key"
+                  type="password"
+                  value={keyInput}
+                  placeholder="sk-..."
+                  autocomplete="off"
+                  class="min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-slate-300"
+                  onInput={(event) => setKeyInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      saveKey();
+                    }
+                  }}
+                ></input>
+                <button
+                  id="save-key"
+                  type="button"
+                  disabled={savingKey || !keyInput.trim()}
+                  class="rounded-xl bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-30"
+                  onClick={() => saveKey()}
+                >
+                  {savingKey ? '保存中…' : '保存'}
+                </button>
+              </div>
+              {keyError ? <div class="mt-2 text-xs text-red-600">{keyError}</div> : null}
+            </div>
+          ) : null}
           <div class="mt-8 flex flex-col gap-1">
             {starters.map((item, index) => (
               <button
@@ -680,6 +754,16 @@ function JS_HEADERS() {
 }
 
 function chatResponse(c, body) {
+  const sessionNow = globalThis.__liveSession;
+  if (sessionNow && sessionNow.inAsk) {
+    return new Response(
+      JSON.stringify({ type: 'error', error: '当前正在处理一轮对话，请等待完成。' }) + '\n',
+      {
+        status: 409,
+        headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+      },
+    );
+  }
   const encoder = new TextEncoder();
   const input = String(body && body.input != null ? body.input : '');
   const stream = new ReadableStream({
@@ -776,8 +860,26 @@ function buildWebApp() {
     }),
   );
   app.get('/__live/api/history', (c) => c.json(historyList(), 200, JSON_HEADERS()));
+  app.get('/__live/api/config', (c) => c.json({ hasKey: !!readApiKey() }, 200, JSON_HEADERS()));
+  app.post('/__live/api/config', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    try {
+      saveApiKey(body && body.apiKey);
+      return c.json({ hasKey: true }, 200, JSON_HEADERS());
+    } catch (error) {
+      return c.json({ error: String(error && error.message ? error.message : error) }, 400, JSON_HEADERS());
+    }
+  });
   app.post('/__live/api/chat', async (c) => {
     const body = await c.req.json().catch(() => ({}));
+    const session = globalThis.__liveSession;
+    if (session && session.inAsk) {
+      return c.body(
+        JSON.stringify({ type: 'error', error: '当前正在处理一轮对话，请等待完成。' }) + '\n',
+        409,
+        { 'content-type': 'application/x-ndjson; charset=utf-8' },
+      );
+    }
     return chatResponse(c, body);
   });
   app.get('/__live/client/chat.js', (c) => {
@@ -824,21 +926,45 @@ function appUrl(name) {
 
 async function boot() {
   if (globalThis.__web && globalThis.__web.server) return globalThis.__web;
-  const app = buildWebApp();
+  const initialApp = buildWebApp();
+  const initialSource = __kernel.definitionSource('buildWebApp') || '';
   const rawPort = process.env.LIVE_PORT;
   const port = rawPort != null && rawPort !== '' ? Number(rawPort) : LIVE_PORT_DEFAULT;
   const info = await new Promise((resolve, reject) => {
     const server = liveNodeServer.serve(
-      { fetch: app.fetch, hostname: '127.0.0.1', port, overrideGlobalObjects: false },
+      {
+        fetch: async (request, env, ctx) => {
+          const web = globalThis.__web;
+          const source = __kernel.definitionSource('buildWebApp') || '';
+          if (web && web.appSource !== source) {
+            try {
+              web.app = buildWebApp();
+              web.appSource = source;
+            } catch (error) {
+              return new Response(
+                'web app build error: ' + String(error && error.message ? error.message : error),
+                { status: 500 },
+              );
+            }
+          }
+          const active = web && web.app ? web.app : initialApp;
+          return await active.fetch(request, env, ctx);
+        },
+        hostname: '127.0.0.1',
+        port,
+        overrideGlobalObjects: false,
+      },
       () => {
-      const address = server.address();
-      const actualPort = typeof address === 'object' && address ? address.port : port;
-      resolve({ server, port: actualPort });
-    });
+        const address = server.address();
+        const actualPort = typeof address === 'object' && address ? address.port : port;
+        resolve({ server, port: actualPort });
+      },
+    );
     server.on('error', reject);
   });
   globalThis.__web = {
-    app,
+    app: initialApp,
+    appSource: initialSource,
     server: info.server,
     port: info.port,
     url: 'http://127.0.0.1:' + info.port,
@@ -846,6 +972,33 @@ async function boot() {
   };
   console.log('[live] web app: ' + globalThis.__web.url);
   return globalThis.__web;
+}
+
+// ---- API Key 配置（保存在数据目录 api-key.txt，不需要环境变量） ----
+
+function apiKeyPath() {
+  return livePath.join(__kernel.dataDir, 'api-key.txt');
+}
+
+function readApiKey() {
+  const envKey = process.env.DEEPSEEK_API_KEY;
+  if (envKey && String(envKey).trim()) return String(envKey).trim();
+  try {
+    const key = liveFs.readFileSync(apiKeyPath(), 'utf8').replace(/^\uFEFF/, '').trim();
+    if (key) return key;
+  } catch {
+    /* not configured yet */
+  }
+  return '';
+}
+
+function saveApiKey(value) {
+  const key = String(value == null ? '' : value).trim();
+  if (!key) throw new Error('API Key 不能为空');
+  liveFs.mkdirSync(livePath.dirname(apiKeyPath()), { recursive: true });
+  liveFs.writeFileSync(apiKeyPath(), key, { encoding: 'utf8', mode: 0o600 });
+  process.env.DEEPSEEK_API_KEY = key;
+  return true;
 }
 
 // ---- agent 循环 ----
@@ -874,10 +1027,11 @@ function getSystemPrompt() {
     }
   });
 - component 必须是顶层具名定义，且组件体自包含：只能在内部定义辅助函数，不能引用其他运行时全局变量；可以用的外部名字只有 jsx、Fragment、hooks 和标准浏览器 API（fetch、document、window 等）。需要服务端数据时在组件内用 useEffect + fetch('/apps/<name>/api/...')；需要持久化数据时在 routes 的 API 里读写 state。
-- 样式直接写 UnoCSS wind 原子类，默认界面使用浅色简洁风格，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件或大段自定义样式。
+- 样式直接写 UnoCSS wind 原子类，默认界面使用浅色简洁风格，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件或大段自定义样式。界面不要使用 emoji，图标用 Lucide 图标类（如 i-lucide-plus、i-lucide-flag、i-lucide-arrow-left）。
 - 回复用户时用 appUrl('my-app') 得到完整地址（形如 http://127.0.0.1:43123/apps/my-app/），方便直接点击打开。应用内可以在顶栏放返回 Agent 对话的链接（href="/"）；纯服务端渲染页面可用 c.html(renderPage('标题', <Page />))，其中 Page 是使用 JSX 的普通函数。
 - 创建或修改后用 fetch(appUrl('my-app'))、fetch(appUrl('my-app') + 'api/...') 等验证页面和接口，再回复 URL。
-- 所有应用共享同一个端口和同一个 Hono app；不要为每个应用单独 listen 端口。
+- 实现联网搜索、文件/图片、语音等能力时，直接调用 DeepSeek 提供的对应功能。API Key 可用 readApiKey() 读取，当前模型名在 process.env.DEEPSEEK_MODEL（默认 deepseek-chat），端点在 process.env.DEEPSEEK_ENDPOINT。
+- 所有应用共享同一个端口和同一个 Hono app；不要为每个应用单独 listen 端口。如果修改 buildWebApp，保留 /__live/api/config 等基础路由（页面通过它读取/保存 API Key 配置）；修改 buildWebApp 后新路由会在下一次请求自动生效，不需要手动重启服务。不要在 eval 中调用 /__live/api/chat、chatResponse() 或 ask() 测试自己（会嵌套当前对话），也不要用桩函数覆盖 ask/chatResponse 做测试；用普通 GET/API 路由验证。
 
 工具：
 - eval(code)：在全局作用域执行脚本，返回最后一个表达式的结果（Promise 自动 await）；这是修改定义和测试的主要方式。
@@ -888,8 +1042,8 @@ function getSystemPrompt() {
 }
 
 async function complete(messages, toolDefs) {
-  const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey) throw new Error('DEEPSEEK_API_KEY is not set');
+  const apiKey = readApiKey();
+  if (!apiKey) throw new Error('尚未配置 DeepSeek API Key，请在首页填写。');
   const endpoint = process.env.DEEPSEEK_ENDPOINT || 'https://api.deepseek.com/chat/completions';
   const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
   const body = { model, messages };
@@ -939,6 +1093,9 @@ async function ask(input, options) {
       /* 监听者错误不影响对话 */
     }
   };
+  const session = (globalThis.__liveSession ||= { messages: [] });
+  if (session.inAsk) throw new Error('当前正在处理一轮对话，不能嵌套调用 ask');
+  session.inAsk = true;
   const messages = sessionMessages();
   const system = { role: 'system', content: getSystemPrompt() };
   if (messages[0] && messages[0].role === 'system') messages[0] = system;
@@ -976,6 +1133,7 @@ async function ask(input, options) {
     emit({ type: 'error', text: msg });
     return 'Error: ' + msg;
   } finally {
+    session.inAsk = false;
     try {
       __kernel.snapshotIfChanged('turn: ' + String(input == null ? '' : input).slice(0, 80));
     } catch {
