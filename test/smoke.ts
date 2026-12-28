@@ -96,15 +96,14 @@ var typedConfig: { label: string } = { label: 'v1' };`);
     db.close();
   }
 
-  // 通用 TSX：执行转换、快照保留 TSX 原文、服务端渲染
+  // 通用 TSX：React JSX 工厂、快照保留 TSX 原文
   const jsxOut = await kernel.run(
     `var JsxCard = (props: { label: string }) => <div class="p-2">{props.label}</div>; JsxCard({ label: "tsx" })`,
   );
-  assert.equal(jsxOut.tag, 'div');
-  assert.equal(jsxOut.props.class, 'p-2');
+  assert.equal(jsxOut.type, 'div');
+  assert.equal(jsxOut.props.className, 'p-2');
+  assert.equal(jsxOut.props.children, 'tsx');
   assert.ok(kernel.sourceView().includes('<div class="p-2">{props.label}</div>'));
-  const jsxSsr = String(await kernel.run(`renderPage('T', <JsxCard label="ssr" />)`));
-  assert.ok(jsxSsr.includes('<div class="p-2">ssr</div>'));
 
   const search = String(await kernel.run('searchTool({ pattern: "function add", context: 0 })'));
   assert.ok(search.includes('function add'));
@@ -204,8 +203,8 @@ var typedConfig: { label: string } = { label: 'v1' };`);
   assert.ok(kernel.snapshotSource().includes('/** typed helper */'));
   assert.ok(kernel.sourceView().includes('/** typed helper */'));
   assert.ok(kernel.sourceView().includes('<div class="p-2">{props.label}</div>'));
-  const jsxRestored = String(await kernel.run(`renderPage('T', <JsxCard label="restore" />)`));
-  assert.ok(jsxRestored.includes('<div class="p-2">restore</div>'));
+  const jsxRestored = await kernel.run(`JsxCard({ label: "restore" })`);
+  assert.equal(jsxRestored.props.children, 'restore');
   assert.ok(kernel.sourceView().includes('function typedAdd(a: number, b: number): { sum: number }'));
   assert.ok(kernel.sourceView().includes('var typedConfig: { label: string }'));
   assert.equal(await kernel.run('add(3, 4)'), 12);

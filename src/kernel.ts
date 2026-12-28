@@ -4,10 +4,10 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { stripTypeScriptTypes } from 'node:module';
 import ts from 'typescript';
 import * as inspector from 'node:inspector';
 import { DatabaseSync } from 'node:sqlite';
+import { runInThisContext } from 'node:vm';
 
 /** 稳定的 JSON 编解码器：不依赖 V8 内部序列化版本，跨 Node/Electron 版本可读。 */
 export function encodeValue(value: unknown): string {
@@ -255,6 +255,69 @@ function mergeAssignmentSource(oldSource: string | undefined, name: string, rhs:
   return `var ${name} = ${rhs};`;
 }
 
+function hasTopLevelReturn(sf: ts.SourceFile): boolean {
+  let found = false;
+  const visit = (node: ts.Node, fnDepth: number) => {
+    if (found) return;
+    const nextDepth = ts.isFunctionLike(node) ? fnDepth + 1 : fnDepth;
+    if (nextDepth === 0 && ts.isReturnStatement(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, (child) => visit(child, nextDepth));
+  };
+  for (const stmt of sf.statements) visit(stmt, 0);
+  return found;
+}
+
+/**
+ * 把一段已编译的 JS 包进 async IIFE，使顶层 await 可用；
+ * 顶层 var/function 改写成 globalThis 赋值，保留单作用域语义。
+ */
+function buildAsyncVmSource(js: string): string {
+  const sf = ts.createSourceFile('live-runtime.js', js, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  if (hasTopLevelReturn(sf)) throw new SyntaxError('Illegal return statement');
+  const hoisted: string[] = [];
+  const body: string[] = [];
+  const statements = sf.statements;
+  const last = statements.length ? statements[statements.length - 1] : undefined;
+  const lastExpr = last && ts.isExpressionStatement(last) ? last : undefined;
+  for (const stmt of statements) {
+    if (stmt === lastExpr) continue;
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      const name = stmt.name.text;
+      const src = js.slice(stmt.getStart(sf), stmt.getEnd());
+      hoisted.push(`globalThis[${JSON.stringify(name)}] = (${src});`);
+      continue;
+    }
+    if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt) || ts.isExportAssignment(stmt)) {
+      throw new SyntaxError('不支持顶层 import/export 声明');
+    }
+    if (
+      ts.isVariableStatement(stmt) &&
+      (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0 &&
+      stmt.declarationList.declarations.every((d) => ts.isIdentifier(d.name))
+    ) {
+      for (const decl of stmt.declarationList.declarations) {
+        const name = (decl.name as ts.Identifier).text;
+        if (decl.initializer) {
+          const init = js.slice(decl.initializer.getStart(sf), decl.initializer.getEnd());
+          body.push(`globalThis[${JSON.stringify(name)}] = (${init});`);
+        } else {
+          body.push(`if (!(${JSON.stringify(name)} in globalThis)) globalThis[${JSON.stringify(name)}] = undefined;`);
+        }
+      }
+      continue;
+    }
+    body.push(js.slice(stmt.getStart(sf), stmt.getEnd()));
+  }
+  if (lastExpr) {
+    const expr = js.slice(lastExpr.expression.getStart(sf), lastExpr.expression.getEnd());
+    body.push(`return (${expr});`);
+  }
+  return `(async () => {\n${hoisted.join('\n')}\n${body.join('\n')}\n})()`;
+}
+
 const RESERVED = new Set(['state', '__kernel', '__kernel_stash']);
 const NAME_RE = /^[A-Za-z_$][\w$]*$/;
 
@@ -355,67 +418,22 @@ function parseNpmSpecifier(specifier: string): NpmSpecifier {
   };
 }
 
-/**
- * inspector Runtime.evaluate 的 replMode 不提供动态 import 回调，
- * 这里把独立的 import(...) 改写到 kernel.importModule(...)。
- */
+/** 将独立的动态 import(...) 改写为 __kernel.importModule(...)（AST 方式，避免正则/模板干扰）。 */
 function rewriteDynamicImports(code: string): string {
-  let out = '';
-  let i = 0;
-  let prevSig = '';
-  while (i < code.length) {
-    const c = code[i];
-    const next = code[i + 1];
-    if (c === '/' && next === '/') {
-      const nl = code.indexOf('\n', i + 2);
-      const j = nl < 0 ? code.length : nl;
-      out += code.slice(i, j);
-      i = j;
-      continue;
+  const sf = ts.createSourceFile('rewrite.js', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const ranges: Array<[number, number]> = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      ranges.push([node.expression.getStart(sf), node.expression.getEnd()]);
     }
-    if (c === '/' && next === '*') {
-      const close = code.indexOf('*/', i + 2);
-      const j = close < 0 ? code.length : close + 2;
-      out += code.slice(i, j);
-      i = j;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      const j = skipString(code, i, c);
-      out += code.slice(i, j);
-      i = j;
-      prevSig = c;
-      continue;
-    }
-    if (c === '`') {
-      const j = skipTemplate(code, i);
-      out += code.slice(i, j);
-      i = j;
-      prevSig = '`';
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(c)) {
-      let j = i + 1;
-      while (j < code.length && /[\w$]/.test(code[j])) j++;
-      const word = code.slice(i, j);
-      if (word === 'import' && prevSig !== '.') {
-        let k = j;
-        while (k < code.length && /\s/.test(code[k])) k++;
-        if (code[k] === '(') {
-          out += '__kernel.importModule';
-          i = j;
-          prevSig = 'e';
-          continue;
-        }
-      }
-      out += word;
-      i = j;
-      prevSig = word[word.length - 1];
-      continue;
-    }
-    if (!/\s/.test(c)) prevSig = c;
-    out += c;
-    i++;
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  if (!ranges.length) return code;
+  let out = code;
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const [a, b] = ranges[i];
+    out = out.slice(0, a) + '__kernel.importModule' + out.slice(b);
   }
   return out;
 }
@@ -456,6 +474,8 @@ export class Kernel {
   private readonly requireFromRoot: ReturnType<typeof createRequire>;
   private readonly jsxFactory: string;
   private readonly jsxFragmentFactory: string;
+  private readonly evaluator: 'inspector' | 'vm';
+  private readonly moduleOverrides: Record<string, any>;
   private readonly npmInstalls = new Map<string, Promise<void>>();
   private readonly historyLimit = 100;
 
@@ -464,10 +484,15 @@ export class Kernel {
     state?: Record<string, any>;
     jsxFactory?: string;
     jsxFragmentFactory?: string;
+    evaluator?: 'inspector' | 'vm';
+    rootDir?: string;
+    modules?: Record<string, any>;
   }) {
     this.jsxFactory = opts.jsxFactory ?? 'jsx';
     this.jsxFragmentFactory = opts.jsxFragmentFactory ?? 'Fragment';
-    const runtimeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    this.evaluator = opts.evaluator ?? 'inspector';
+    this.moduleOverrides = opts.modules ?? {};
+    const runtimeRoot = path.resolve(opts.rootDir ?? process.cwd());
     this.requireFromRoot = createRequire(path.join(runtimeRoot, 'package.json'));
     this.dataDir = path.resolve(opts.dir);
     this.dbPath = path.join(this.dataDir, 'runtime.db');
@@ -599,7 +624,7 @@ export class Kernel {
     code: string,
     opts: { timeout?: number; capture?: boolean; save?: boolean; protect?: boolean } = {},
   ): Promise<any> {
-    await this.ensureInspector();
+    if (this.evaluator === 'inspector') await this.ensureInspector();
 
     let failure: unknown = null;
     let failed = false;
@@ -613,22 +638,31 @@ export class Kernel {
 
     try {
       const js = this.compileCode(code);
-      const response = await this.post('Runtime.evaluate', {
-        expression: `${js}\n//# sourceURL=live-runtime.js`,
-        replMode: true,
-        awaitPromise: false,
-        returnByValue: false,
-        generatePreview: false,
-        throwOnSideEffect: false,
-        timeout: opts.timeout ?? 30_000,
-        objectGroup: this.objectGroup,
-      });
-      if (response?.exceptionDetails) {
-        failure = await this.exceptionToError(response.exceptionDetails, response.result);
-        failed = true;
+      if (this.evaluator === 'vm') {
+        const source = buildAsyncVmSource(js);
+        value = await runInThisContext(source, {
+          filename: 'live-runtime.js',
+          displayErrors: true,
+          timeout: opts.timeout ?? 30_000,
+        });
       } else {
-        value = await this.toLiveValue(response.result);
-        if (value && typeof value.then === 'function') value = await value;
+        const response = await this.post('Runtime.evaluate', {
+          expression: `${js}\n//# sourceURL=live-runtime.js`,
+          replMode: true,
+          awaitPromise: false,
+          returnByValue: false,
+          generatePreview: false,
+          throwOnSideEffect: false,
+          timeout: opts.timeout ?? 30_000,
+          objectGroup: this.objectGroup,
+        });
+        if (response?.exceptionDetails) {
+          failure = await this.exceptionToError(response.exceptionDetails, response.result);
+          failed = true;
+        } else {
+          value = await this.toLiveValue(response.result);
+          if (value && typeof value.then === 'function') value = await value;
+        }
       }
     } catch (error) {
       failed = true;
@@ -660,22 +694,22 @@ export class Kernel {
 
   private compileCode(code: string, opts: { rewriteImports?: boolean } = {}): string {
     const { tsx } = parseSource(code, 'defs');
-    let js: string;
-    if (tsx) {
-      const out = ts.transpileModule(code, {
-        fileName: 'defs.tsx',
-        compilerOptions: {
-          target: ts.ScriptTarget.ES2022,
-          module: ts.ModuleKind.ESNext,
-          jsx: ts.JsxEmit.React,
-          jsxFactory: this.jsxFactory,
-          jsxFragmentFactory: this.jsxFragmentFactory,
-        },
-      });
-      js = out.outputText;
-    } else {
-      js = stripTypeScriptTypes(code, { mode: 'strip' });
+    const out = ts.transpileModule(code, {
+      fileName: tsx ? 'defs.tsx' : 'defs.ts',
+      reportDiagnostics: true,
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        jsx: ts.JsxEmit.React,
+        jsxFactory: this.jsxFactory,
+        jsxFragmentFactory: this.jsxFragmentFactory,
+      },
+    });
+    const errorDiagnostic = (out.diagnostics || []).find((d) => d.category === ts.DiagnosticCategory.Error);
+    if (errorDiagnostic) {
+      throw new SyntaxError(ts.flattenDiagnosticMessageText(errorDiagnostic.messageText, '\n'));
     }
+    const js = out.outputText;
     return opts.rewriteImports === false ? js : rewriteDynamicImports(js);
   }
 
@@ -703,33 +737,47 @@ export class Kernel {
     throw new Error('无法解析模块: ' + target);
   }
 
+  private requireModulePath(filePath: string, options?: Record<string, any>): any {
+    if (/\.json$/i.test(filePath)) {
+      return { default: this.requireFromCwd(filePath) };
+    }
+    return this.requireFromCwd(filePath);
+  }
+
   /** 运行时动态 import 的解析入口（由代码里的 import(...) 改写而来）。 */
-  async importModule(specifier: string, options?: Record<string, any>): Promise<any> { 
+  async importModule(specifier: string, options?: Record<string, any>): Promise<any> {
     const importOptions =
       options && typeof options === 'object' && Object.keys(options).length
         ? options.with || options.assert
           ? options
           : { with: options }
         : undefined;
-    let target = String(specifier);
+    const target = String(specifier);
+    if (Object.prototype.hasOwnProperty.call(this.moduleOverrides, target)) {
+      return this.moduleOverrides[target];
+    }
     if (target.startsWith('npm:')) {
       return await this.importNpm(target, importOptions);
     }
-    if (!target.startsWith('node:') && !target.startsWith('file:') && !target.startsWith('data:')) {
-      try {
-        target = this.requireFromCwd.resolve(target);
-      } catch {
-        try {
-          target = this.requireFromRoot.resolve(target);
-        } catch {
-          /* 留给 import 自己解析 */
-        }
-      }
+    if (target.startsWith('node:')) {
+      return this.requireFromCwd(target);
     }
-    if (target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target)) {
-      target = pathToFileURL(target).href;
+    if (target.startsWith('data:')) {
+      return await import(target, importOptions as any);
     }
-    return await import(target, importOptions as any);
+    if (target.startsWith('file:')) {
+      return this.requireModulePath(fileURLToPath(target), importOptions);
+    }
+    if (path.isAbsolute(target) || /^[A-Za-z]:[\\/]/.test(target)) {
+      return this.requireModulePath(target, importOptions);
+    }
+    let resolved: string;
+    try {
+      resolved = this.requireFromCwd.resolve(target);
+    } catch {
+      resolved = this.requireFromRoot.resolve(target);
+    }
+    return this.requireModulePath(resolved, importOptions);
   }
 
   private npmDir(spec: string): string {
@@ -789,8 +837,8 @@ export class Kernel {
     const shim = path.join(pkgDir, shimName);
     const source = `export * as pkg from ${JSON.stringify(parsed.bare)};\n`;
     if (!existsSync(shim) || readFileSync(shim, 'utf8') !== source) writeFileSync(shim, source);
-    const mod = await import(pathToFileURL(shim).href);
-    return mod.pkg;
+    const mod = this.requireFromCwd(shim);
+    return mod.pkg ?? mod.default?.pkg ?? mod;
   }
 
   private renderSource(): string {

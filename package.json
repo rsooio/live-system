@@ -4,26 +4,25 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "start": "npm run build && nw .",
+    "app": "npm run build && nw .",
     "play": "node --disable-warning=ExperimentalWarning src/main.ts",
     "build": "node scripts/build-runtime.mjs",
-    "app": "npm run build && electron .",
-    "test": "node --disable-warning=ExperimentalWarning test/smoke.ts && node --disable-warning=ExperimentalWarning test/bridge.ts && node --disable-warning=ExperimentalWarning test/web.ts",
-    "test:electron": "npm run build && node --disable-warning=ExperimentalWarning test/electron-smoke.mjs",
-    "reset": "rm -rf workspace",
-    "test:all": "npm test && npm run test:electron"
+    "test": "npm run build && node --disable-warning=ExperimentalWarning test/smoke.ts && node --disable-warning=ExperimentalWarning test/vm.ts && node --disable-warning=ExperimentalWarning test/nw.mjs",
+    "reset": "rm -rf workspace"
   },
   "devDependencies": {
-    "electron": "^44.4.3"
+    "nw": "^0.123.0-sdk",
+    "esbuild": "^0.28.2"
   },
-  "main": "electron/main.cjs",
+  "main": "src/nw-main.js",
   "dependencies": {
-    "@hono/node-server": "^2.2.0",
     "@iconify-json/lucide": "^1.2.169",
     "@unocss/core": "^66.15.0",
     "@unocss/preset-icons": "^66.15.0",
     "@unocss/preset-wind3": "^66.15.0",
-    "hono": "^5.0.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.9.3"
   }
 }

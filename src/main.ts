@@ -5,7 +5,8 @@ import { Kernel } from './kernel.ts';
 const seedFile = fileURLToPath(new URL('../seed/core.tsx', import.meta.url));
 const dataDir = process.env.LIVE_DATA_DIR || path.join(process.cwd(), 'workspace');
 
-const kernel = new Kernel({ dir: dataDir });
+const runtimeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const kernel = new Kernel({ dir: dataDir, rootDir: runtimeRoot });
 
 const restored = await kernel.restoreImage();
 if (restored) {

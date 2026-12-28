@@ -1,0 +1,388 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { connectTarget, listTargets } from '../scripts/cdp.mjs';
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function findNw() {
+  if (process.env.NWJS && existsSync(process.env.NWJS)) return process.env.NWJS;
+  const base = path.join(root, 'node_modules', 'nw');
+  if (!existsSync(base)) return null;
+  for (const dir of (awaitDir(base)).sort().reverse()) {
+    if (!dir.startsWith('nwjs')) continue;
+    const candidate = path.join(base, dir, 'nw');
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+function awaitDir(dir) {
+  return requireReaddir(dir);
+}
+import { readdirSync } from 'node:fs';
+function requireReaddir(dir) {
+  return readdirSync(dir);
+}
+
+async function waitFor(fn, timeoutMs, label) {
+  const start = Date.now();
+  let last;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (error) {
+      last = error;
+    }
+    await sleep(100);
+  }
+  throw new Error(`timeout waiting for ${label}${last ? ': ' + last.message : ''}`);
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function startNw({ nwBin, dataDir, cdpPort, endpoint }) {
+  const profile = path.join(dataDir, 'nw-profile');
+  const child = spawn(
+    'xvfb-run',
+    ['-a', nwBin, '--no-sandbox', `--user-data-dir=${profile}`, `--remote-debugging-port=${cdpPort}`, '.'],
+    {
+      cwd: root,
+      detached: true,
+      env: {
+        ...process.env,
+        LIVE_DATA_DIR: dataDir,
+        DEEPSEEK_API_KEY: '',
+        DEEPSEEK_ENDPOINT: endpoint,
+        NW_HIDE: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  let output = '';
+  child.stdout.on('data', (d) => (output += String(d)));
+  child.stderr.on('data', (d) => (output += String(d)));
+  return {
+    child,
+    getLog: () => output,
+    async stop() {
+      try {
+        process.kill(-child.pid, 'SIGTERM');
+      } catch {
+        /* already exited */
+      }
+      await waitFor(() => child.exitCode !== null || child.signalCode !== null, 5000, 'nw exit').catch(() => {});
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        /* already exited */
+      }
+    },
+  };
+}
+
+const mockServer = createServer((req, res) => {
+  let body = '';
+  req.on('data', (chunk) => (body += chunk));
+  req.on('end', () => {
+    try {
+      const payload = JSON.parse(body || '{}');
+      const messages = Array.isArray(payload.messages) ? payload.messages : [];
+      const lastUserIdx = messages.map((m) => m && m.role).lastIndexOf('user');
+      const lastTurn = messages.slice(lastUserIdx + 1);
+      const hasToolResult = lastTurn.some((m) => m && m.role === 'tool');
+      const lastInput = String(messages[lastUserIdx]?.content || '');
+      let message;
+      if (lastInput.includes('计数器')) {
+        if (!hasToolResult) {
+          const code = `function CounterView() {
+  const live = useLive();
+  const count = Number(live.counter || 0);
+  return (
+    <div class="flex min-h-screen items-center justify-center gap-6 bg-emerald-50 text-slate-900">
+      <div id="count" class="text-6xl font-bold">{count}</div>
+      <button id="inc" class="rounded-xl bg-slate-900 px-4 py-2 text-white" onClick={() => updateLive(() => { live.counter = count + 1; })}>+1</button>
+    </div>
+  );
+}
+var counterApp = defineApp({ name: 'counter', title: '计数器', component: CounterView });
+({ url: appUrl('counter'), count: Number(state.counter || 0) })`;
+          message = {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'call_1', type: 'function', function: { name: 'eval', arguments: JSON.stringify({ code }) } },
+            ],
+          };
+        } else {
+          message = { role: 'assistant', content: '计数器已完成：live://apps/counter' };
+        }
+      } else {
+        message = { role: 'assistant', content: '你好，我是 mock' };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message }] }));
+    } catch (error) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: String(error) } }));
+    }
+  });
+});
+
+const nwBin = findNw();
+if (!nwBin) {
+  console.error('NW.js binary not found; run npm install');
+  process.exit(1);
+}
+await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+const endpoint = `http://127.0.0.1:${mockServer.address().port}/chat/completions`;
+const dataDir = mkdtempSync(path.join(os.tmpdir(), 'live-nw-'));
+
+let nw = null;
+let chat = null;
+let background = null;
+const connections = [];
+
+async function connectPageBy(selector) {
+  const target = await waitFor(
+    async () => (await listTargets(cdpPort)).find(selector),
+    15000,
+    'CDP target',
+  );
+  const conn = await connectTarget(cdpPort, target.id);
+  connections.push(conn);
+  return conn;
+}
+
+async function pageWith(selector, timeout = 15000) {
+  await waitFor(async () => {
+    const pages = (await listTargets(cdpPort)).filter((t) => t.type === 'page');
+    for (const target of pages) {
+      // 逐页连接检查 DOM
+      const conn = await connectTarget(cdpPort, target.id);
+      try {
+        const hit = await conn.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+        if (hit) {
+          connections.push(conn);
+          return conn;
+        }
+      } catch {
+        /* retry */
+      }
+      conn.close();
+    }
+    return null;
+  }, timeout, `page with ${selector}`);
+  const pages = (await listTargets(cdpPort)).filter((t) => t.type === 'page');
+  for (const target of pages) {
+    const conn = await connectTarget(cdpPort, target.id);
+    try {
+      if (await conn.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`)) {
+        connections.push(conn);
+        return conn;
+      }
+    } catch {
+      /* ignore */
+    }
+    conn.close();
+  }
+  throw new Error('page not found: ' + selector);
+}
+
+let cdpPort = await freePort();
+try {
+  nw = startNw({ nwBin, dataDir, cdpPort, endpoint });
+  chat = await connectPageBy((t) => t.type === 'page');
+  background = await connectPageBy((t) => t.type === 'background_page');
+
+  await waitFor(() => chat.evaluate(`!!document.querySelector('#input')`), 15000, 'home rendered');
+  await waitFor(() => chat.evaluate(`document.body.innerText.includes('添加多对话功能')`), 5000, 'starters');
+  assert.equal(await chat.evaluate(`document.querySelector('#input').placeholder`), '例如：做一个番茄钟计时器');
+  assert.equal(await chat.evaluate(`getComputedStyle(document.querySelector('#root > div')).backgroundColor`), 'rgb(250, 250, 250)');
+
+  // 点击预设 prompt 填入输入框
+  await chat.evaluate(`[...document.querySelectorAll('button')].find((b) => b.innerText.includes('添加多对话功能')).click(); true`);
+  await waitFor(() => chat.evaluate(`document.querySelector('#input').value.includes('多对话功能')`), 5000, 'prompt filled');
+  console.log('home + preset ok');
+
+  // API Key 面板：未配置时填写并保存到数据目录
+  await waitFor(() => chat.evaluate(`!!document.querySelector('#api-key')`), 5000, 'api key panel');
+  await chat.evaluate(`(() => {
+    const el = document.querySelector('#api-key');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'sk-test-nw');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await waitFor(() => chat.evaluate(`document.querySelector('#save-key')?.disabled === false`), 5000, 'save key enabled');
+  await chat.evaluate(`document.querySelector('#save-key').click(); true`);
+  await waitFor(() => chat.evaluate(`document.querySelector('#api-key') === null`), 5000, 'api key saved');
+  assert.equal(readFileSync(path.join(dataDir, 'api-key.txt'), 'utf8'), 'sk-test-nw');
+  console.log('api key panel ok');
+
+  // 发送普通聊天消息
+  await chat.evaluate(`(() => {
+    const el = document.querySelector('#input');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '你好');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await waitFor(() => chat.evaluate(`document.querySelector('#send')?.disabled === false`), 5000, 'send enabled');
+  await chat.evaluate(`document.querySelector('#send').click(); true`);
+  await waitFor(() => chat.evaluate(`document.body.innerText.includes('你好，我是 mock')`), 10000, 'assistant reply');
+  await waitFor(() => chat.evaluate(`document.querySelector('#input')?.disabled === false`), 5000, 'idle after reply');
+  console.log('chat send ok');
+
+  // 通过 agent eval 创建共享状态应用
+  await chat.evaluate(`(() => {
+    const el = document.querySelector('#input');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '请创建一个计数器应用');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await waitFor(() => chat.evaluate(`document.querySelector('#send')?.disabled === false`), 5000, 'send2 enabled');
+  await chat.evaluate(`document.querySelector('#send').click(); true`);
+  await waitFor(() => chat.evaluate(`document.body.innerText.includes('计数器已完成')`), 15000, 'app created reply');
+  await waitFor(() => chat.evaluate(`!!document.querySelector('a[href="live://apps/counter"]')`), 5000, 'app link rendered');
+  console.log('agent eval + app link ok');
+
+  // 点击聊天里的 live:// 链接打开应用窗口
+  const beforePages = (await listTargets(cdpPort)).filter((t) => t.type === 'page').map((t) => t.id);
+  await chat.evaluate(`document.querySelector('a[href="live://apps/counter"]').click(); true`);
+  const appConn = await waitFor(async () => {
+    const pages = (await listTargets(cdpPort)).filter((t) => t.type === 'page' && !beforePages.includes(t.id));
+    for (const target of pages) {
+      const conn = await connectTarget(cdpPort, target.id);
+      try {
+        if (await conn.evaluate(`!!document.querySelector('#inc')`)) {
+          connections.push(conn);
+          return conn;
+        }
+      } catch {
+        /* retry */
+      }
+      conn.close();
+    }
+    return null;
+  }, 10000, 'counter window');
+  await waitFor(() => appConn.evaluate(`document.querySelector('#count')?.textContent === '0'`), 5000, 'counter initial');
+  assert.equal(await appConn.evaluate(`document.querySelector('#root > div').className.includes('bg-emerald-50')`), true);
+  assert.equal(await background.evaluate(`Number(state.counter || 0)`), 0);
+
+  // 点击应用按钮 -> 共享 state 更新
+  await appConn.evaluate(`document.querySelector('#inc').click(); true`);
+  await waitFor(() => appConn.evaluate(`document.querySelector('#count')?.textContent === '1'`), 5000, 'counter 1');
+  assert.equal(await background.evaluate(`Number(state.counter || 0)`), 1);
+  console.log('app window + shared state ok');
+
+  // 打开第二个应用窗口，状态实时同步
+  await background.evaluate(`openApp('counter', { newWindow: true })`);
+  const app2Conn = await waitFor(async () => {
+    const pages = (await listTargets(cdpPort)).filter((t) => t.type === 'page');
+    const appPages = pages.filter((t) => t.id !== chat.target.id);
+    for (const target of appPages) {
+      const conn = await connectTarget(cdpPort, target.id);
+      try {
+        const text = await conn.evaluate(`document.querySelector('#count')?.textContent`);
+        if (text === '1') {
+          connections.push(conn);
+          return conn;
+        }
+      } catch {
+        /* retry */
+      }
+      conn.close();
+    }
+    return null;
+  }, 10000, 'second counter window');
+  await app2Conn.evaluate(`document.querySelector('#inc').click(); true`);
+  await waitFor(
+    async () =>
+      (await appConn.evaluate(`document.querySelector('#count')?.textContent`)) === '2' &&
+      (await app2Conn.evaluate(`document.querySelector('#count')?.textContent`)) === '2',
+    5000,
+    'both windows synced',
+  );
+  assert.equal(await background.evaluate(`Number(state.counter || 0)`), 2);
+  console.log('multi-window shared state sync ok');
+
+  // 热更新组件 + 新样式
+  const newCode = `function CounterView() {
+  const live = useLive();
+  const count = Number(live.counter || 0);
+  return (
+    <div class="flex min-h-screen items-center justify-center gap-6 bg-sky-100 text-slate-900">
+      <div id="count" class="text-6xl font-bold">计数 {count}</div>
+      <button id="inc" class="rounded-xl bg-slate-900 px-4 py-2 text-white" onClick={() => updateLive(() => { live.counter = count + 1; })}>加一</button>
+    </div>
+  );
+}`;
+  await background.evaluate(`evalTool(${JSON.stringify({ code: newCode })}).then((r) => r.slice(0, 80))`);
+  await waitFor(
+    async () =>
+      (await appConn.evaluate(`document.querySelector('#count')?.textContent`)) === '计数 2' &&
+      (await app2Conn.evaluate(`document.querySelector('#count')?.textContent`)) === '计数 2',
+    8000,
+    'hot reload component',
+  );
+  assert.equal(await appConn.evaluate(`document.querySelector('#root > div').className.includes('bg-sky-100')`), true);
+  console.log('hot reload + live styles ok');
+
+  // 重启：默认无记忆（对话清空），但应用定义和 state 持久化
+  for (const conn of connections.splice(0)) conn.close();
+  await nw.stop();
+  cdpPort = await freePort();
+  nw = startNw({ nwBin, dataDir, cdpPort, endpoint });
+  chat = await connectPageBy((t) => t.type === 'page');
+  await waitFor(() => chat.evaluate(`!!document.querySelector('#input')`), 15000, 'home after restart');
+  await waitFor(() => chat.evaluate(`document.body.innerText.includes('添加多对话功能')`), 5000, 'starters after restart');
+  assert.equal(await chat.evaluate(`document.querySelectorAll('.msg').length`), 0);
+  assert.equal(await chat.evaluate(`document.querySelector('#api-key') === null`), true);
+  background = await connectPageBy((t) => t.type === 'background_page');
+  await waitFor(() => background.evaluate(`typeof openApp === 'function'`), 5000, 'runtime restored');
+  const beforeRestartPages = (await listTargets(cdpPort)).filter((t) => t.type === 'page').map((t) => t.id);
+  await background.evaluate(`openApp('counter')`);
+  const restoredApp = await waitFor(async () => {
+    const pages = (await listTargets(cdpPort)).filter((t) => t.type === 'page' && !beforeRestartPages.includes(t.id));
+    for (const target of pages) {
+      const conn = await connectTarget(cdpPort, target.id);
+      try {
+        if (await conn.evaluate(`document.querySelector('#count')?.textContent === '计数 2'`)) {
+          connections.push(conn);
+          return conn;
+        }
+      } catch {
+        /* retry */
+      }
+      conn.close();
+    }
+    return null;
+  }, 10000, 'restored app state');
+  assert.equal(await restoredApp.evaluate(`document.querySelector('#root > div').className.includes('bg-sky-100')`), true);
+  console.log('restart persistence + no memory ok');
+  console.log('nw ok');
+} finally {
+  for (const conn of connections) {
+    try {
+      conn.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (nw) await nw.stop();
+  mockServer.close();
+  rmSync(dataDir, { recursive: true, force: true });
+}
