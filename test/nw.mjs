@@ -440,6 +440,50 @@ try {
   );
   console.log('react refresh preserves component state ok');
 
+  // 聊天 Markdown 渲染：标题、列表、代码块、表格、链接
+  const markdownText = [
+    '## 标题',
+    '',
+    '- 第一项',
+    '- **第二项**',
+    '',
+    '1. 步骤一',
+    '2. 步骤二',
+    '',
+    '```js',
+    'const x = 1',
+    '```',
+    '',
+    '| 名称 | 值 |',
+    '|---|---|',
+    '| A | 1 |',
+    '',
+    '[live://apps/counter](live://apps/counter)',
+  ].join('\n');
+  await background.evaluate(`liveStore.updateSession((ss) => { ss.items = [...ss.items, { kind: 'assistant', text: ${JSON.stringify(markdownText)} }]; })`);
+  await waitFor(
+    () => chat.evaluate(`!!document.querySelector('.msg.assistant h2') && !!document.querySelector('.msg.assistant ul li') && !!document.querySelector('.msg.assistant ol li') && !!document.querySelector('.msg.assistant pre code') && !!document.querySelector('.msg.assistant table td') && !!document.querySelector('.msg.assistant a[href="live://apps/counter"]')`),
+    5000,
+    'markdown rendered',
+  );
+  const markdownInfo = JSON.parse(
+    await chat.evaluate(`JSON.stringify({
+      h2: document.querySelector('.msg.assistant h2')?.textContent,
+      ul: document.querySelectorAll('.msg.assistant ul li').length,
+      ol: document.querySelectorAll('.msg.assistant ol li').length,
+      code: document.querySelector('.msg.assistant pre code')?.textContent,
+      cells: document.querySelectorAll('.msg.assistant table td').length,
+      strong: document.querySelector('.msg.assistant strong')?.textContent
+    })`),
+  );
+  assert.equal(markdownInfo.h2, '标题');
+  assert.equal(markdownInfo.ul, 2);
+  assert.equal(markdownInfo.ol, 2);
+  assert.equal(markdownInfo.code, 'const x = 1');
+  assert.equal(markdownInfo.cells, 2);
+  assert.equal(markdownInfo.strong, '第二项');
+  console.log('chat markdown ok');
+
   // 重启：默认无记忆（对话清空），但应用定义和 state 持久化
   for (const conn of connections.splice(0)) conn.close();
   await nw.stop();

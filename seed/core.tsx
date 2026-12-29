@@ -375,6 +375,8 @@ var LIVE_BASE_CSS =
   '*,::before,::after{box-sizing:border-box}' +
   'html,body,#root{margin:0;padding:0;height:100%}' +
   'body{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}' +
+  '.chat-md h1,.chat-md h2,.chat-md h3,.chat-md h4,.chat-md p,.chat-md pre,.chat-md blockquote,.chat-md ul,.chat-md ol,.chat-md hr{margin:0}' +
+  '.chat-md ul,.chat-md ol{padding-left:1.25rem}' +
   'button,input,textarea{font:inherit;color:inherit;background:transparent;border:0;padding:0;margin:0}' +
   'button{cursor:pointer}button:disabled{cursor:default}';
 
@@ -620,7 +622,10 @@ async function openLiveWindow(rootName, options) {
   applyLiveStyles(win, await unoCssText());
   const portalId = globalThis.__liveHost.addPortal(rootName, container, () => jsx(LiveAppRoot, { name: rootName }));
   liveWindows.add(win);
-  win.on('closed', () => {
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     liveWindows.delete(win);
     if (liveChatWindow === win) liveChatWindow = null;
     for (const [k, v] of liveAppWindows) if (v === win) liveAppWindows.delete(k);
@@ -629,7 +634,9 @@ async function openLiveWindow(rootName, options) {
     } catch {
       /* ignore */
     }
-  });
+  };
+  win.on('close', cleanup);
+  win.on('closed', cleanup);
   return win;
 }
 
@@ -829,6 +836,288 @@ async function chatSend() {
   }
 }
 
+// ---- 对话 Markdown 渲染（轻量实现，不引入外部依赖） ----
+
+function renderChatLink(key, url, label) {
+  if (url.startsWith('live://')) {
+    return jsx(
+      'a',
+      {
+        key,
+        class: 'break-all text-blue-600 underline',
+        href: url,
+        onClick: (event) => {
+          event.preventDefault();
+          const matched = /^live:\/\/apps\/([^/?#]+)/.exec(url);
+          if (matched) Promise.resolve(openApp(decodeURIComponent(matched[1]))).catch(() => {});
+        },
+      },
+      label || url,
+    );
+  }
+  return jsx(
+    'a',
+    {
+      key,
+      class: 'break-all text-blue-600 underline',
+      href: url,
+      onClick: (event) => {
+        event.preventDefault();
+        try {
+          if (typeof nw !== 'undefined' && nw.Shell && nw.Shell.openExternal) nw.Shell.openExternal(url);
+        } catch {
+          /* ignore */
+        }
+      },
+    },
+    label || url,
+  );
+}
+
+function renderChatInline(text, keyPrefix) {
+  const prefix = keyPrefix || 'i';
+  const tokenRe = /(\[[^\]\n]+\]\((?:live:\/\/|https?:\/\/)[^)\s]+\)|\*\*[^\n]+?\*\*|`[^`\n]+`|(?:https?:\/\/|live:\/\/)[^\s<>"'`]+)/;
+  const out = [];
+  let rest = String(text == null ? '' : text);
+  let key = 0;
+  while (rest.length) {
+    const m = tokenRe.exec(rest);
+    if (!m) {
+      out.push(rest);
+      break;
+    }
+    if (m.index > 0) out.push(rest.slice(0, m.index));
+    const raw = m[0];
+    if (raw.startsWith('[') && raw.includes('](')) {
+      const idx = raw.indexOf('](');
+      out.push(renderChatLink(`${prefix}-${key++}`, raw.slice(idx + 2, -1), raw.slice(1, idx)));
+    } else if (raw.startsWith('**') && raw.endsWith('**') && raw.length > 4) {
+      out.push(jsx('strong', { key: `${prefix}-${key++}`, class: 'font-semibold text-slate-900' }, raw.slice(2, -2)));
+    } else if (raw.startsWith('`') && raw.endsWith('`')) {
+      out.push(
+        jsx('code', { key: `${prefix}-${key++}`, class: 'rounded bg-slate-100 px-1 py-0.5 font-mono text-[13px] text-slate-700' }, raw.slice(1, -1)),
+      );
+    } else {
+      const linkUrl = raw.replace(/[)\],.;!?*_`]+$/, '');
+      const trailing = raw.slice(linkUrl.length);
+      if (linkUrl) out.push(renderChatLink(`${prefix}-${key++}`, linkUrl));
+      if (trailing) out.push(trailing);
+    }
+    rest = rest.slice(m.index + raw.length);
+  }
+  return out;
+}
+
+function renderChatList(nodes, keyPrefix) {
+  const blocks = [];
+  let i = 0;
+  let groupIndex = 0;
+  while (i < nodes.length) {
+    const ordered = nodes[i].ordered;
+    const group = [];
+    while (i < nodes.length && nodes[i].ordered === ordered) group.push(nodes[i++]);
+    const listClass = ordered ? 'list-decimal space-y-1' : 'list-disc space-y-1';
+    blocks.push(
+      jsx(
+        ordered ? 'ol' : 'ul',
+        { key: `${keyPrefix}-g${groupIndex++}`, class: listClass },
+        ...group.map((item, itemIndex) => {
+          const childKey = `${keyPrefix}-i${groupIndex}-${itemIndex}`;
+          return jsx(
+            'li',
+            { key: itemIndex, class: 'break-words' },
+            ...renderChatInline(item.text, childKey),
+            item.children.length ? renderChatList(item.children, childKey + '-c') : null,
+          );
+        }),
+      ),
+    );
+  }
+  return blocks;
+}
+
+function parseChatTableCells(line) {
+  let body = String(line || '').trim();
+  if (body.startsWith('|')) body = body.slice(1);
+  if (body.endsWith('|')) body = body.slice(0, -1);
+  return body.split('|').map((cell) => cell.trim());
+}
+
+function isChatTableSeparator(line) {
+  const cells = parseChatTableCells(line);
+  return cells.length > 1 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
+}
+
+function renderChatMarkdown(text, keyPrefix) {
+  const prefix = keyPrefix || 'md';
+  const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+  let blockIndex = 0;
+  const nextKey = () => `${prefix}-b${blockIndex++}`;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    const fence = /^\s*(```|~~~)/.exec(line);
+    if (fence) {
+      const marker = fence[1];
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith(marker)) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push(
+        jsx(
+          'pre',
+          { key: nextKey(), class: 'overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs leading-6 text-slate-100' },
+          jsx('code', { class: 'font-mono' }, codeLines.join('\n')),
+        ),
+      );
+      continue;
+    }
+
+    const heading = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      const tag = level === 1 ? 'h1' : level === 2 ? 'h2' : level === 3 ? 'h3' : 'h4';
+      const cls =
+        level === 1
+          ? 'text-xl font-semibold tracking-tight text-slate-900'
+          : level === 2
+            ? 'text-lg font-semibold tracking-tight text-slate-900'
+            : level === 3
+              ? 'text-base font-semibold text-slate-900'
+              : 'text-sm font-semibold text-slate-800';
+      blocks.push(jsx(tag, { key: nextKey(), class: cls }, ...renderChatInline(heading[2], `${prefix}-h${blockIndex}`)));
+      i++;
+      continue;
+    }
+
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push(jsx('hr', { key: nextKey(), class: 'border-0 border-t border-slate-200' }));
+      i++;
+      continue;
+    }
+
+    if (/^\s*>/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push(
+        jsx(
+          'blockquote',
+          { key: nextKey(), class: 'border-l-2 border-slate-300 pl-3 text-slate-600' },
+          ...renderChatMarkdown(quoteLines.join('\n'), `${prefix}-q${blockIndex}`),
+        ),
+      );
+      continue;
+    }
+
+    if (line.includes('|') && i + 1 < lines.length && isChatTableSeparator(lines[i + 1])) {
+      const header = parseChatTableCells(line);
+      const rows = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        rows.push(parseChatTableCells(lines[i]));
+        i++;
+      }
+      blocks.push(
+        jsx(
+          'div',
+          { key: nextKey(), class: 'overflow-x-auto rounded-xl border border-slate-200' },
+          jsx(
+            'table',
+            { class: 'w-full border-collapse text-left text-sm' },
+            jsx(
+              'thead',
+              { class: 'bg-slate-50 text-slate-700' },
+              jsx(
+                'tr',
+                null,
+                ...header.map((cell, cellIndex) =>
+                  jsx(
+                    'th',
+                    { key: cellIndex, class: 'whitespace-nowrap px-3 py-2 font-medium' },
+                    ...renderChatInline(cell, `${prefix}-th${blockIndex}-${cellIndex}`),
+                  ),
+                ),
+              ),
+            ),
+            jsx(
+              'tbody',
+              { class: 'divide-y divide-slate-200' },
+              ...rows.map((row, rowIndex) =>
+                jsx(
+                  'tr',
+                  { key: rowIndex },
+                  ...row.map((cell, cellIndex) =>
+                    jsx(
+                      'td',
+                      { key: cellIndex, class: 'px-3 py-2 align-top' },
+                      ...renderChatInline(cell, `${prefix}-td${blockIndex}-${rowIndex}-${cellIndex}`),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      continue;
+    }
+
+    const listMatch = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+    if (listMatch) {
+      const roots = [];
+      const stack = [{ indent: -1, children: roots }];
+      while (i < lines.length) {
+        const itemMatch = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
+        if (!itemMatch) break;
+        const indent = itemMatch[1].replace(/\t/g, '  ').length;
+        const ordered = /^\d/.test(itemMatch[2]);
+        const node = { indent, ordered, text: itemMatch[3], children: [] };
+        while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop();
+        stack[stack.length - 1].children.push(node);
+        stack.push({ indent, children: node.children });
+        i++;
+      }
+      blocks.push(...renderChatList(roots, nextKey()));
+      continue;
+    }
+
+    const paraLines = [];
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (!cur.trim()) break;
+      if (/^\s*(```|~~~|#{1,6}\s|>)/.test(cur)) break;
+      if (/^\s*([-*+]|\d+[.)])\s+/.test(cur)) break;
+      if (cur.includes('|') && i + 1 < lines.length && isChatTableSeparator(lines[i + 1])) break;
+      if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(cur)) break;
+      paraLines.push(cur);
+      i++;
+    }
+    if (paraLines.length) {
+      blocks.push(
+        jsx(
+          'p',
+          { key: nextKey(), class: 'break-words whitespace-pre-wrap' },
+          ...renderChatInline(paraLines.join('\n'), `${prefix}-p${blockIndex}`),
+        ),
+      );
+    }
+  }
+  return blocks;
+}
+
 function ChatApp() {
   const session = useSession();
   const items = Array.isArray(session.items) ? session.items : [];
@@ -871,77 +1160,6 @@ function ChatApp() {
         '请做一个可以直接玩的扫雷游戏：包含棋盘、地雷、旗子、剩余雷数和重新开始按钮，第一次点击不会踩雷，胜利或失败都有清楚提示。界面简洁美观，并在顶栏放一个返回 Agent 对话的入口。',
     },
   ];
-
-  function renderLink(key, url, label) {
-    if (url.startsWith('live://')) {
-      return jsx(
-        'a',
-        {
-          key,
-          class: 'break-all text-blue-600 underline',
-          href: url,
-          onClick: (event) => {
-            event.preventDefault();
-            const matched = /^live:\/\/apps\/([^/?#]+)/.exec(url);
-            if (matched) Promise.resolve(openApp(decodeURIComponent(matched[1]))).catch(() => {});
-          },
-        },
-        label || url,
-      );
-    }
-    return jsx(
-      'a',
-      {
-        key,
-        class: 'break-all text-blue-600 underline',
-        href: url,
-        onClick: (event) => {
-          event.preventDefault();
-          try {
-            if (typeof nw !== 'undefined' && nw.Shell && nw.Shell.openExternal) nw.Shell.openExternal(url);
-          } catch {
-            /* ignore */
-          }
-        },
-      },
-      label || url,
-    );
-  }
-
-  function rich(text) {
-    const tokenRe = /(\[[^\]\n]+\]\((?:live:\/\/|https?:\/\/)[^)\s]+\)|\*\*[^\n]+?\*\*|`[^`\n]+`|(?:https?:\/\/|live:\/\/)[^\s<>"'`]+)/;
-    const out = [];
-    let rest = String(text == null ? '' : text);
-    let key = 0;
-    while (rest.length) {
-      const m = tokenRe.exec(rest);
-      if (!m) {
-        out.push(rest);
-        break;
-      }
-      if (m.index > 0) out.push(rest.slice(0, m.index));
-      const raw = m[0];
-      if (raw.startsWith('[') && raw.includes('](')) {
-        const idx = raw.indexOf('](');
-        const label = raw.slice(1, idx);
-        const url = raw.slice(idx + 2, -1);
-        out.push(renderLink(key++, url, label));
-      } else if (raw.startsWith('**') && raw.endsWith('**') && raw.length > 4) {
-        out.push(jsx('strong', { key: key++, class: 'font-semibold text-slate-900' }, raw.slice(2, -2)));
-      } else if (raw.startsWith('`') && raw.endsWith('`')) {
-        out.push(
-          jsx('code', { key: key++, class: 'rounded bg-slate-100 px-1 py-0.5 font-mono text-[13px] text-slate-700' }, raw.slice(1, -1)),
-        );
-      } else {
-        const linkUrl = raw.replace(/[)\].,;!?*_`]+$/, '');
-        const trailing = raw.slice(linkUrl.length);
-        if (linkUrl) out.push(renderLink(key++, linkUrl));
-        if (trailing) out.push(trailing);
-      }
-      rest = rest.slice(m.index + raw.length);
-    }
-    return out;
-  }
 
   useEffect(() => {
     const el = chatRef.current;
@@ -1107,7 +1325,7 @@ function ChatApp() {
                 key: index,
                 class: 'msg user ml-auto max-w-[85%] whitespace-pre-wrap rounded-3xl bg-slate-100 px-4 py-2.5 text-[15px] leading-6 text-slate-900',
               },
-              ...rich(item.text),
+              ...renderChatInline(item.text, `u${index}`),
             );
           }
           if (item.kind === 'error') {
@@ -1117,16 +1335,16 @@ function ChatApp() {
                 key: index,
                 class: 'msg error max-w-full whitespace-pre-wrap rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700',
               },
-              ...rich(item.text),
+              ...renderChatInline(item.text, `e${index}`),
             );
           }
           return jsx(
             'div',
             {
               key: index,
-              class: 'msg assistant max-w-full whitespace-pre-wrap px-1 text-[15px] leading-7 text-slate-800',
+              class: 'msg assistant max-w-full break-words px-1 text-[15px] leading-7 text-slate-800',
             },
-            ...rich(item.text),
+            jsx('div', { class: 'chat-md flex flex-col gap-3' }, ...renderChatMarkdown(item.text, `a${index}`)),
           );
         }),
         busy ? jsx('div', { class: 'px-1 text-sm text-slate-400' }, '…') : null,
@@ -1197,7 +1415,7 @@ function getSystemPrompt() {
   var counterApp = defineApp({ name: 'counter', title: '计数器', component: CounterView });
 - 应用规范：
   var myApp = defineApp({ name: 'my-app', title: '我的应用', component: MyView });
-  component 必须是顶层函数/具名组件；只写组件和状态逻辑，不需要 routes/API/fetch；持久数据放 state，进程内界面/会话状态放 session，统一通过 action + liveStore 修改。
+  component 必须是顶层函数/具名组件（大写名字）；组件不要定义在另一个函数内部或使用匿名箭头函数，确保 React Refresh 可以按定义名热替换。只写组件和状态逻辑，不需要 routes/API/fetch；持久数据放 state，进程内界面/会话状态放 session，统一通过 action + liveStore 修改。
   使用 openApp('my-app') 打开应用窗口；openAgentWindow() 打开或聚焦对话窗口；重新 eval 更新组件或 action 后，已打开的窗口会自动热更新样式和组件，store 数据保持不变。React 组件就是普通顶层函数（大写名字）：重定义同名组件时由 React Refresh 热替换，hooks 结构不变则保留组件内部 state，hook 结构变化则自动重新挂载；不需要重新执行 defineApp。
   在回复里用 appUrl('my-app') 得到 live://apps/my-app 链接，用户点击即可打开应用窗口。
   样式直接用 UnoCSS wind 原子类，默认浅色简洁，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件。界面不要使用 emoji，图标用 Lucide 图标类（如 i-lucide-plus、i-lucide-flag、i-lucide-arrow-left）。
@@ -1205,6 +1423,8 @@ function getSystemPrompt() {
 - 组件在 Node 主上下文执行，不要在组件或事件处理器里使用 window/document 等浏览器 DOM API；需要 DOM 时用 React ref。输入控件用 value + onChange；按钮用 onClick。
 - 修改对话界面时保持运行时 action + liveStore 模式：ChatApp 相关逻辑在 chatSend/chatSetInput/chatPickStarter/chatSaveKey 等函数中，界面只用 useSession() 渲染；不要在 ChatApp 内复制重要状态到 useState。
 - 验证 UI 时可以直接在 eval 中打开窗口或用 openApp 检查，使用 liveStore.inspect()/liveStore.log() 调试状态流转；不要用 HTTP 请求或端口测试。
+- 涉及棋盘、列表、表格、弹窗等布局时，不要只看 DOM 是否存在或文本内容，必须用 getBoundingClientRect / getComputedStyle 检查关键元素的真实宽高、位置和可见性；验证完成后清理测试数据，交付干净的初始状态。
+- 对用户回复使用中文，简洁说明实现结果和实际验证结果。
 
 工具：
 - eval(code)：在全局作用域执行脚本，返回最后一个表达式的结果（Promise 自动 await）；这是修改定义和测试的主要方式。
