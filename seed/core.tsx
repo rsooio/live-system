@@ -252,6 +252,7 @@ function sessionState() {
   if (typeof s.keyInput !== 'string') s.keyInput = '';
   if (typeof s.keyError !== 'string') s.keyError = '';
   if (typeof s.savingKey !== 'boolean') s.savingKey = false;
+  if (typeof s.status !== 'string') s.status = '';
   return s;
 }
 
@@ -375,8 +376,13 @@ var LIVE_BASE_CSS =
   '*,::before,::after{box-sizing:border-box}' +
   'html,body,#root{margin:0;padding:0;height:100%}' +
   'body{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}' +
-  '.chat-md h1,.chat-md h2,.chat-md h3,.chat-md h4,.chat-md p,.chat-md pre,.chat-md blockquote,.chat-md ul,.chat-md ol,.chat-md hr{margin:0}' +
+  'h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit;margin:0}' +
+  'p,figure,blockquote,pre,hr{margin:0}' +
+  'ul,ol{margin:0;padding:0;list-style:none}' +
+  'a{color:inherit;text-decoration:inherit}' +
   '.chat-md ul,.chat-md ol{padding-left:1.25rem}' +
+  '.chat-md ul{list-style:disc}' +
+  '.chat-md ol{list-style:decimal}' +
   'button,input,textarea{font:inherit;color:inherit;background:transparent;border:0;padding:0;margin:0}' +
   'button{cursor:pointer}button:disabled{cursor:default}';
 
@@ -789,6 +795,7 @@ async function chatSend() {
     ss.items = [...baseItems, userItem];
     ss.input = '';
     ss.busy = true;
+    ss.status = '正在思考…';
   }, 'chat/send');
   let assistantSeen = false;
   let sawError = false;
@@ -806,6 +813,14 @@ async function chatSend() {
             turnItems.push({ kind: 'assistant', text: value });
           }
           publish();
+        } else if (ev.type === 'tool_call') {
+          liveStore.updateSession((ss) => {
+            ss.status = '正在执行 ' + String(ev.name || '工具') + '…';
+          }, 'chat/tool');
+        } else if (ev.type === 'tool_result') {
+          liveStore.updateSession((ss) => {
+            ss.status = '正在思考…';
+          }, 'chat/tool');
         } else if (ev.type === 'error') {
           sawError = true;
           turnItems.push({ kind: 'error', text: String(ev.text == null ? '出错了' : ev.text) });
@@ -832,6 +847,7 @@ async function chatSend() {
   } finally {
     liveStore.updateSession((ss) => {
       ss.busy = false;
+      ss.status = '';
     }, 'chat/idle');
   }
 }
@@ -1123,6 +1139,7 @@ function ChatApp() {
   const items = Array.isArray(session.items) ? session.items : [];
   const input = session.input;
   const busy = session.busy;
+  const status = session.status || '';
   const hasKey = session.hasKey;
   const keyInput = session.keyInput;
   const keyError = session.keyError;
@@ -1347,7 +1364,14 @@ function ChatApp() {
             jsx('div', { class: 'chat-md flex flex-col gap-3' }, ...renderChatMarkdown(item.text, `a${index}`)),
           );
         }),
-        busy ? jsx('div', { class: 'px-1 text-sm text-slate-400' }, '…') : null,
+        busy
+          ? jsx(
+              'div',
+              { class: 'flex items-center gap-2 px-1 text-sm text-slate-400' },
+              jsx('span', { class: 'i-lucide-loader-circle h-4 w-4 animate-spin' }),
+              status || '正在处理…',
+            )
+          : null,
       ),
     ),
     jsx(
@@ -1418,7 +1442,7 @@ function getSystemPrompt() {
   component 必须是顶层函数/具名组件（大写名字）；组件不要定义在另一个函数内部或使用匿名箭头函数，确保 React Refresh 可以按定义名热替换。只写组件和状态逻辑，不需要 routes/API/fetch；持久数据放 state，进程内界面/会话状态放 session，统一通过 action + liveStore 修改。
   使用 openApp('my-app') 打开应用窗口；openAgentWindow() 打开或聚焦对话窗口；重新 eval 更新组件或 action 后，已打开的窗口会自动热更新样式和组件，store 数据保持不变。React 组件就是普通顶层函数（大写名字）：重定义同名组件时由 React Refresh 热替换，hooks 结构不变则保留组件内部 state，hook 结构变化则自动重新挂载；不需要重新执行 defineApp。
   在回复里用 appUrl('my-app') 得到 live://apps/my-app 链接，用户点击即可打开应用窗口。
-  样式直接用 UnoCSS wind 原子类，默认浅色简洁，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件。界面不要使用 emoji，图标用 Lucide 图标类（如 i-lucide-plus、i-lucide-flag、i-lucide-arrow-left）。
+  样式直接用 UnoCSS wind 原子类，默认浅色简洁，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件。基础样式已做轻量重置：标题/段落无默认 margin，ul/ol 无默认缩进和符号；需要列表时显式使用 list-disc / list-decimal 并加 pl-5。界面不要使用 emoji，图标用 Lucide 图标类（如 i-lucide-plus、i-lucide-flag、i-lucide-arrow-left）。
   应用顶栏可放「返回 Agent 对话」按钮：onClick={() => openAgentWindow()}。
 - 组件在 Node 主上下文执行，不要在组件或事件处理器里使用 window/document 等浏览器 DOM API；需要 DOM 时用 React ref。输入控件用 value + onChange；按钮用 onClick。
 - 修改对话界面时保持运行时 action + liveStore 模式：ChatApp 相关逻辑在 chatSend/chatSetInput/chatPickStarter/chatSaveKey 等函数中，界面只用 useSession() 渲染；不要在 ChatApp 内复制重要状态到 useState。

@@ -262,6 +262,7 @@ try {
   await waitFor(() => chat.evaluate(`document.querySelector('#send')?.disabled === false`), 5000, 'slow send enabled');
   await chat.evaluate(`document.querySelector('#send').click(); true`);
   await waitFor(() => background.evaluate(`liveStore.session.busy === true`), 5000, 'slow busy');
+  await waitFor(() => chat.evaluate(`document.body.innerText.includes('正在')`), 3000, 'busy status shown');
   const altChatCode = `function ChatApp() {
   const session = useSession();
   const items = Array.isArray(session.items) ? session.items : [];
@@ -496,6 +497,7 @@ try {
   assert.equal(await chat.evaluate(`document.querySelector('#api-key') === null`), true);
   background = await connectPageBy((t) => t.type === 'background_page');
   await waitFor(() => background.evaluate(`typeof openApp === 'function'`), 5000, 'runtime restored');
+  assert.equal(await background.evaluate(`liveStore.session.status === ''`), true);
   const beforeRestartPages = (await listTargets(cdpPort)).filter((t) => t.type === 'page').map((t) => t.id);
   await background.evaluate(`openApp('counter')`);
   const restoredApp = await waitFor(async () => {
