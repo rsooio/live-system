@@ -229,38 +229,140 @@ var tools = [
   },
 ];
 
-// ---- 共享状态与响应式界面 ----
+// ---- 集中式状态管理（runtime 持有，React 只订阅和渲染） ----
 
-var liveListeners = new Set();
-var liveVersion = 0;
-
-function notifyLive() {
-  liveVersion++;
-  for (const fn of [...liveListeners]) {
-    try {
-      fn();
-    } catch {
-      /* 单个订阅者错误不影响其他窗口 */
+function sessionState() {
+  const s = (globalThis.__liveSession ||= { messages: [] });
+  if (!Array.isArray(s.messages)) s.messages = [];
+  if (!Array.isArray(s.items)) {
+    s.items = [];
+    for (const m of s.messages) {
+      if (!m) continue;
+      if (m.role === 'user' && m.content) s.items.push({ kind: 'user', text: String(m.content) });
+      else if (m.role === 'assistant' && m.content) s.items.push({ kind: 'assistant', text: String(m.content) });
     }
   }
+  if (typeof s.input !== 'string') s.input = '';
+  if (typeof s.busy !== 'boolean') s.busy = false;
+  if (s.hasKey === undefined) s.hasKey = !!readApiKey();
+  if (typeof s.keyInput !== 'string') s.keyInput = '';
+  if (typeof s.keyError !== 'string') s.keyError = '';
+  if (typeof s.savingKey !== 'boolean') s.savingKey = false;
+  return s;
 }
 
-function updateLive(mutator) {
-  const result = typeof mutator === 'function' ? mutator(state) : undefined;
-  notifyLive();
-  return result;
+var liveStore = (() => {
+  const listeners = new Set();
+  const actionLog = [];
+  let version = 0;
+
+  function getSession() {
+    return sessionState();
+  }
+
+  function getSnapshot() {
+    return version;
+  }
+
+  function subscribe(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+
+  function flush() {
+    version++;
+    for (const fn of [...listeners]) {
+      try {
+        fn();
+      } catch {
+        /* 单个订阅者错误不影响其他窗口 */
+      }
+    }
+  }
+
+  function pushLog(name, payload) {
+    actionLog.push({ at: Date.now(), name: String(name || 'update'), payload });
+    if (actionLog.length > 300) actionLog.shift();
+  }
+
+  function dispatch(name, updater, payload) {
+    const session = getSession();
+    const result = typeof updater === 'function' ? updater({ state, session }, payload) : undefined;
+    pushLog(name, payload);
+    flush();
+    return result;
+  }
+
+  function update(mutator, name) {
+    return dispatch(name || 'state/update', () => (typeof mutator === 'function' ? mutator(state) : undefined));
+  }
+
+  function updateSession(mutator, name) {
+    const session = getSession();
+    return dispatch(name || 'session/update', () => (typeof mutator === 'function' ? mutator(session) : undefined));
+  }
+
+  return {
+    get state() {
+      return state;
+    },
+    get session() {
+      return getSession();
+    },
+    getSnapshot,
+    subscribe,
+    dispatch,
+    update,
+    updateSession,
+    log() {
+      return actionLog.slice();
+    },
+    clearLog() {
+      actionLog.length = 0;
+    },
+    inspect() {
+      return {
+        version,
+        listeners: listeners.size,
+        state,
+        session: getSession(),
+        recentActions: actionLog.slice(-20),
+      };
+    },
+    stats() {
+      return {
+        version,
+        listeners: listeners.size,
+        actions: actionLog.length,
+        stateKeys: Object.keys(state),
+        sessionKeys: Object.keys(getSession()),
+      };
+    },
+  };
+})();
+
+function useStore(selector) {
+  useSyncExternalStore(liveStore.subscribe, liveStore.getSnapshot, liveStore.getSnapshot);
+  const snapshot = { state, session: liveStore.session };
+  return typeof selector === 'function' ? selector(snapshot) : snapshot;
 }
 
 function useLive() {
-  useSyncExternalStore(
-    (callback) => {
-      liveListeners.add(callback);
-      return () => liveListeners.delete(callback);
-    },
-    () => liveVersion,
-    () => liveVersion,
-  );
+  useStore();
   return state;
+}
+
+function useSession() {
+  useStore();
+  return liveStore.session;
+}
+
+function updateLive(mutator, name) {
+  return liveStore.update(mutator, name);
+}
+
+function updateSession(mutator, name) {
+  return liveStore.updateSession(mutator, name);
 }
 
 // ---- UnoCSS（wind + Lucide 图标） ----
@@ -363,19 +465,14 @@ function applyLiveStyles(win, css) {
 async function refreshRuntimeUI() {
   if (typeof nw === 'undefined') return;
   const css = await unoCssText();
-  notifyLive();
+  liveStore.dispatch('ui/refresh');
   for (const win of [...liveWindows]) applyLiveStyles(win, css);
 }
 
 function LiveAppRoot(props) {
   useLive();
-  const heldChatRef = useRef(null);
   const name = props && props.name;
-  if (name === 'chat') {
-    const inAsk = !!(globalThis.__liveSession && globalThis.__liveSession.inAsk);
-    if (!inAsk || !heldChatRef.current) heldChatRef.current = ChatApp;
-    return jsx(heldChatRef.current, null);
-  }
+  if (name === 'chat') return jsx(ChatApp, null);
   const def = liveAppMap().get(name);
   if (!def) {
     return jsx('div', { class: 'p-6 text-sm text-slate-500' }, '应用不存在');
@@ -519,20 +616,122 @@ function saveApiKey(value) {
   return true;
 }
 
-// ---- 聊天界面 ----
+// ---- 聊天界面（运行时 action + 纯渲染组件） ----
+
+function chatSetInput(value) {
+  liveStore.updateSession((s) => {
+    s.input = String(value == null ? '' : value);
+  }, 'chat/input');
+}
+
+function chatPickStarter(prompt) {
+  liveStore.updateSession((s) => {
+    s.input = String(prompt == null ? '' : prompt);
+  }, 'chat/pick-starter');
+}
+
+function chatSetKeyInput(value) {
+  liveStore.updateSession((s) => {
+    s.keyInput = String(value == null ? '' : value);
+  }, 'chat/key-input');
+}
+
+function chatSaveKey() {
+  const s = liveStore.session;
+  const value = String(s.keyInput || '').trim();
+  if (!value || s.savingKey) return;
+  liveStore.updateSession((ss) => {
+    ss.savingKey = true;
+    ss.keyError = '';
+  }, 'chat/key-save-start');
+  try {
+    saveApiKey(value);
+    liveStore.updateSession((ss) => {
+      ss.hasKey = true;
+      ss.keyInput = '';
+      ss.savingKey = false;
+      ss.keyError = '';
+    }, 'chat/key-saved');
+  } catch (error) {
+    liveStore.updateSession((ss) => {
+      ss.keyError = String(error && error.message ? error.message : error);
+      ss.savingKey = false;
+    }, 'chat/key-save-error');
+  }
+}
+
+async function chatSend() {
+  const s = liveStore.session;
+  const text = String(s.input || '').trim();
+  if (!text || s.busy) return;
+  const baseItems = Array.isArray(s.items) ? s.items.slice() : [];
+  const userItem = { kind: 'user', text };
+  const turnItems = [];
+  const publish = () => {
+    liveStore.updateSession((ss) => {
+      ss.items = [...baseItems, userItem, ...turnItems.map((it) => ({ ...it }))];
+    }, 'chat/stream');
+  };
+  liveStore.updateSession((ss) => {
+    ss.items = [...baseItems, userItem];
+    ss.input = '';
+    ss.busy = true;
+  }, 'chat/send');
+  let assistantSeen = false;
+  let sawError = false;
+  try {
+    const result = await ask(text, {
+      onEvent: (ev) => {
+        if (!ev) return;
+        if (ev.type === 'assistant') {
+          const value = String(ev.text == null ? '' : ev.text);
+          if (!value) return;
+          assistantSeen = true;
+          if (turnItems.length && turnItems[turnItems.length - 1].kind === 'assistant') {
+            turnItems[turnItems.length - 1].text += '\n\n' + value;
+          } else {
+            turnItems.push({ kind: 'assistant', text: value });
+          }
+          publish();
+        } else if (ev.type === 'error') {
+          sawError = true;
+          turnItems.push({ kind: 'error', text: String(ev.text == null ? '出错了' : ev.text) });
+          publish();
+        }
+      },
+    });
+    const finalText = String(result == null ? '' : result);
+    if (finalText) {
+      if (finalText.startsWith('Error:')) {
+        if (!sawError) {
+          sawError = true;
+          turnItems.push({ kind: 'error', text: finalText.replace(/^Error:\s*/, '') });
+          publish();
+        }
+      } else if (!assistantSeen) {
+        turnItems.push({ kind: 'assistant', text: finalText });
+        publish();
+      }
+    }
+  } catch (error) {
+    turnItems.push({ kind: 'error', text: String(error && error.message ? error.message : error) });
+    publish();
+  } finally {
+    liveStore.updateSession((ss) => {
+      ss.busy = false;
+    }, 'chat/idle');
+  }
+}
 
 function ChatApp() {
-  const [items, setItems] = useState(() => {
-    const out = [];
-    for (const m of historyList()) out.push({ kind: m.role, text: String(m.content || '') });
-    return out;
-  });
-  const [input, setInput] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [hasKey, setHasKey] = useState(() => !!readApiKey());
-  const [keyInput, setKeyInput] = useState('');
-  const [keyError, setKeyError] = useState('');
-  const [savingKey, setSavingKey] = useState(false);
+  const session = useSession();
+  const items = Array.isArray(session.items) ? session.items : [];
+  const input = session.input;
+  const busy = session.busy;
+  const hasKey = session.hasKey;
+  const keyInput = session.keyInput;
+  const keyError = session.keyError;
+  const savingKey = session.savingKey;
   const inputRef = useRef(null);
   const chatRef = useRef(null);
 
@@ -650,78 +849,8 @@ function ChatApp() {
     el.style.height = Math.min(200, Math.max(24, el.scrollHeight)) + 'px';
   }, [input, items.length]);
 
-  function saveKey() {
-    const value = keyInput.trim();
-    if (!value || savingKey) return;
-    setSavingKey(true);
-    setKeyError('');
-    try {
-      saveApiKey(value);
-      setHasKey(true);
-      setKeyInput('');
-    } catch (error) {
-      setKeyError(String(error && error.message ? error.message : error));
-    } finally {
-      setSavingKey(false);
-    }
-  }
-
-  async function sendMessage() {
-    const text = input.trim();
-    if (!text || busy) return;
-    const baseItems = items;
-    const userItem = { kind: 'user', text };
-    const turnItems = [];
-    setItems([...baseItems, userItem]);
-    setInput('');
-    setBusy(true);
-    const publish = () => setItems([...baseItems, userItem, ...turnItems.map((it) => ({ ...it }))]);
-    let assistantSeen = false;
-    let sawError = false;
-    try {
-      const result = await ask(text, {
-        onEvent: (ev) => {
-          if (!ev) return;
-          if (ev.type === 'assistant') {
-            const value = String(ev.text == null ? '' : ev.text);
-            if (!value) return;
-            assistantSeen = true;
-            if (turnItems.length && turnItems[turnItems.length - 1].kind === 'assistant') {
-              turnItems[turnItems.length - 1].text += '\n\n' + value;
-            } else {
-              turnItems.push({ kind: 'assistant', text: value });
-            }
-            publish();
-          } else if (ev.type === 'error') {
-            sawError = true;
-            turnItems.push({ kind: 'error', text: String(ev.text == null ? '出错了' : ev.text) });
-            publish();
-          }
-        },
-      });
-      const finalText = String(result == null ? '' : result);
-      if (finalText) {
-        if (finalText.startsWith('Error:')) {
-          if (!sawError) {
-            sawError = true;
-            turnItems.push({ kind: 'error', text: finalText.replace(/^Error:\s*/, '') });
-            publish();
-          }
-        } else if (!assistantSeen) {
-          turnItems.push({ kind: 'assistant', text: finalText });
-          publish();
-        }
-      }
-    } catch (error) {
-      turnItems.push({ kind: 'error', text: String(error && error.message ? error.message : error) });
-      publish();
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function pickStarter(prompt) {
-    setInput(prompt);
+  function onPickStarter(prompt) {
+    chatPickStarter(prompt);
     setTimeout(() => {
       const el = inputRef.current;
       if (el) {
@@ -735,7 +864,7 @@ function ChatApp() {
     }, 0);
   }
 
-  const sendDisabled = busy || !input.trim();
+  const sendDisabled = busy || !String(input || '').trim();
 
   const composer = jsx(
     'div',
@@ -749,11 +878,11 @@ function ChatApp() {
       placeholder: '例如：做一个番茄钟计时器',
       spellcheck: false,
       class: 'max-h-48 min-h-6 flex-1 resize-none border-0 bg-transparent p-0 text-[15px] leading-6 text-slate-900 outline-none placeholder:text-slate-400 disabled:opacity-50',
-      onChange: (event) => setInput(event.target.value),
+      onChange: (event) => chatSetInput(event.target.value),
       onKeyDown: (event) => {
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
           event.preventDefault();
-          sendMessage();
+          chatSend();
         }
       },
     }),
@@ -764,7 +893,7 @@ function ChatApp() {
         type: 'button',
         disabled: sendDisabled,
         class: 'grid h-9 w-9 shrink-0 place-items-center rounded-full bg-slate-900 text-lg leading-none text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-20',
-        onClick: () => sendMessage(),
+        onClick: () => chatSend(),
       },
       '↑',
     ),
@@ -787,11 +916,11 @@ function ChatApp() {
               placeholder: 'sk-...',
               autocomplete: 'off',
               class: 'min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-slate-300',
-              onChange: (event) => setKeyInput(event.target.value),
+              onChange: (event) => chatSetKeyInput(event.target.value),
               onKeyDown: (event) => {
                 if (event.key === 'Enter') {
                   event.preventDefault();
-                  saveKey();
+                  chatSaveKey();
                 }
               },
             }),
@@ -800,9 +929,9 @@ function ChatApp() {
               {
                 id: 'save-key',
                 type: 'button',
-                disabled: savingKey || !keyInput.trim(),
+                disabled: savingKey || !String(keyInput || '').trim(),
                 class: 'rounded-xl bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-30',
-                onClick: () => saveKey(),
+                onClick: () => chatSaveKey(),
               },
               savingKey ? '保存中…' : '保存',
             ),
@@ -839,7 +968,7 @@ function ChatApp() {
                 key: index,
                 type: 'button',
                 class: 'flex items-center gap-3 rounded-xl border-0 bg-transparent px-3 py-3 text-left transition hover:bg-slate-100',
-                onClick: () => pickStarter(item.prompt),
+                onClick: () => onPickStarter(item.prompt),
               },
               jsx('span', { class: 'h-4 w-4 shrink-0 text-slate-400 ' + item.icon }),
               jsx(
@@ -908,9 +1037,7 @@ function ChatApp() {
 // ---- 对话与 agent 循环 ----
 
 function sessionMessages() {
-  const session = (globalThis.__liveSession ||= { messages: [] });
-  if (!Array.isArray(session.messages)) session.messages = [];
-  return session.messages;
+  return sessionState().messages;
 }
 
 function historyList() {
@@ -940,28 +1067,38 @@ function getSystemPrompt() {
 - 默认没有对话记忆：对话只保存在当前进程内存里（sessionMessages() / globalThis.__liveSession），关闭或重启即丢失。实现多对话/保存对话功能时，把对话保存进 state 并修改 ChatApp/ask 即可。
 - API Key 通过 readApiKey() 读取，saveApiKey(value) 保存到数据目录；不要在界面中回显已保存的 key。
 
-共享状态与界面（核心）：
-- state 是所有窗口共享的实时持久状态。界面组件用 useLive() 订阅它，用 updateLive(mutator) 修改它；修改后所有打开的窗口会立即重新渲染并保持同步。
-- 示例：
+共享状态与界面（核心：集中式运行时 store）：
+- 所有重要状态和业务逻辑都集中在运行时的 liveStore 里，React 组件只负责订阅和渲染；组件内 useState 只放纯临时的 DOM 状态。这样组件重挂载、重定义或热更新时，业务数据、对话进度、输入内容、busy 状态都不会丢失，逻辑和界面可以各自独立热替换。
+- liveStore API：
+  - liveStore.state = 持久化 state（SQLite 保存）；liveStore.session = 进程内临时 session（对话 messages/items、输入、busy、API Key 面板等，默认无记忆）
+  - liveStore.dispatch('模块/动作名', ({ state, session }, payload) => {...}) 执行具名动作并通知所有窗口；业务逻辑写成运行时里的具名 action 函数，组件只调用它
+  - liveStore.update(mutator, name?) / liveStore.updateSession(mutator, name?) 是简写；updateLive()/updateSession() 也是同一 store 的便捷入口
+  - liveStore.log() 查看最近 300 条动作日志；liveStore.inspect()/liveStore.stats() 查看状态、订阅数、动作历史（调试用）
+- React hooks：useStore(selector?) 返回 { state, session }（可按 selector 取值）；useLive() 订阅并返回 state；useSession() 订阅并返回 session；所有窗口共享同一个 store，任何动作立即同步到所有窗口。
+- 示例（状态和动作在组件外，组件只订阅+dispatch）：
+  function counterInc() {
+    liveStore.dispatch('counter/inc', ({ state }) => { state.count = Number(state.count || 0) + 1; });
+  }
   function CounterView() {
     const live = useLive();
     const count = Number(live.count || 0);
     return (
       <div class="flex min-h-screen items-center justify-center bg-neutral-50">
-        <button class="rounded-xl bg-slate-900 px-6 py-3 text-white" onClick={() => updateLive(() => { live.count = count + 1; })}>{count}</button>
+        <button class="rounded-xl bg-slate-900 px-6 py-3 text-white" onClick={counterInc}>{count}</button>
       </div>
     );
   }
   var counterApp = defineApp({ name: 'counter', title: '计数器', component: CounterView });
 - 应用规范：
   var myApp = defineApp({ name: 'my-app', title: '我的应用', component: MyView });
-  component 必须是顶层函数/具名组件；只写组件和状态逻辑，不需要 routes/API/fetch；数据放 state，界面用 useLive()/updateLive()。
-  使用 openApp('my-app') 打开应用窗口；openAgentWindow() 打开或聚焦对话窗口；重新 eval 更新组件后，已打开的窗口会自动热更新样式和组件。
+  component 必须是顶层函数/具名组件；只写组件和状态逻辑，不需要 routes/API/fetch；持久数据放 state，进程内界面/会话状态放 session，统一通过 action + liveStore 修改。
+  使用 openApp('my-app') 打开应用窗口；openAgentWindow() 打开或聚焦对话窗口；重新 eval 更新组件或 action 后，已打开的窗口会自动热更新样式和组件，store 数据保持不变。
   在回复里用 appUrl('my-app') 得到 live://apps/my-app 链接，用户点击即可打开应用窗口。
   样式直接用 UnoCSS wind 原子类，默认浅色简洁，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件。界面不要使用 emoji，图标用 Lucide 图标类（如 i-lucide-plus、i-lucide-flag、i-lucide-arrow-left）。
   应用顶栏可放「返回 Agent 对话」按钮：onClick={() => openAgentWindow()}。
 - 组件在 Node 主上下文执行，不要在组件或事件处理器里使用 window/document 等浏览器 DOM API；需要 DOM 时用 React ref。输入控件用 value + onChange；按钮用 onClick。
-- 验证 UI 时可以直接在 eval 中打开窗口或用 openApp 检查；不要用 HTTP 请求或端口测试。
+- 修改对话界面时保持运行时 action + liveStore 模式：ChatApp 相关逻辑在 chatSend/chatSetInput/chatPickStarter/chatSaveKey 等函数中，界面只用 useSession() 渲染；不要在 ChatApp 内复制重要状态到 useState。
+- 验证 UI 时可以直接在 eval 中打开窗口或用 openApp 检查，使用 liveStore.inspect()/liveStore.log() 调试状态流转；不要用 HTTP 请求或端口测试。
 
 工具：
 - eval(code)：在全局作用域执行脚本，返回最后一个表达式的结果（Promise 自动 await）；这是修改定义和测试的主要方式。

@@ -131,11 +131,17 @@ var counterApp = defineApp({ name: 'counter', title: '计数器', component: Cou
         } else {
           message = { role: 'assistant', content: '计数器已完成：live://apps/counter' };
         }
+      } else if (lastInput.includes('慢速测试')) {
+        message = { role: 'assistant', content: '慢速完成' };
       } else {
         message = { role: 'assistant', content: '你好，我是 mock' };
       }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message }] }));
+      const reply = () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message }] }));
+      };
+      if (lastInput.includes('慢速测试')) setTimeout(reply, 700);
+      else reply();
     } catch (error) {
       res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { message: String(error) } }));
@@ -245,6 +251,54 @@ try {
   await waitFor(() => chat.evaluate(`document.body.innerText.includes('你好，我是 mock')`), 10000, 'assistant reply');
   await waitFor(() => chat.evaluate(`document.querySelector('#input')?.disabled === false`), 5000, 'idle after reply');
   console.log('chat send ok');
+
+  // 集中式 store：慢请求进行中重定义 ChatApp 会重新挂载组件，状态不能丢失
+  await chat.evaluate(`(() => {
+    const el = document.querySelector('#input');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '慢速测试');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await waitFor(() => chat.evaluate(`document.querySelector('#send')?.disabled === false`), 5000, 'slow send enabled');
+  await chat.evaluate(`document.querySelector('#send').click(); true`);
+  await waitFor(() => background.evaluate(`liveStore.session.busy === true`), 5000, 'slow busy');
+  const altChatCode = `function ChatApp() {
+  const session = useSession();
+  const items = Array.isArray(session.items) ? session.items : [];
+  const last = items[items.length - 1];
+  return (
+    <div data-testid="alt-chat" class="p-4 text-slate-900">
+      <div id="alt-busy">{session.busy ? 'busy' : 'idle'}</div>
+      <div id="alt-count">{String(items.length)}</div>
+      <div id="alt-last">{String(last && last.text ? last.text : '')}</div>
+    </div>
+  );
+}`;
+  await background.evaluate(`globalThis.__savedChatSource = __kernel.definitionSource('ChatApp'); evalTool(${JSON.stringify({ code: altChatCode })}).then((r) => r.slice(0, 60))`);
+  await waitFor(
+    () => chat.evaluate(`document.querySelector('#alt-busy')?.textContent === 'busy' && document.querySelector('#alt-last')?.textContent?.includes('慢速测试') === true`),
+    5000,
+    'alt ChatApp mounted with preserved busy/messages',
+  );
+  await waitFor(
+    () => chat.evaluate(`document.querySelector('#alt-busy')?.textContent === 'idle' && document.querySelector('#alt-last')?.textContent?.includes('慢速完成') === true`),
+    10000,
+    'alt ChatApp receives streamed reply',
+  );
+  const storeDebug = JSON.parse(await background.evaluate(`JSON.stringify({ stats: liveStore.stats(), log: liveStore.log().slice(-12).map((x) => x.name), hasState: !!liveStore.inspect().state })`));
+  assert.ok(storeDebug.log.includes('chat/send'), 'action log should include chat/send');
+  assert.ok(storeDebug.log.includes('chat/stream'), 'action log should include chat/stream');
+  assert.ok(storeDebug.stats.actions > 0);
+  console.log('central store + remount during ask ok');
+
+  // 恢复原 ChatApp，store 中的消息应完整保留
+  await background.evaluate(`evalTool({ code: globalThis.__savedChatSource }).then((r) => r.slice(0, 60))`);
+  await waitFor(
+    () => chat.evaluate(`!!document.querySelector('#input') && document.body.innerText.includes('慢速完成') && document.body.innerText.includes('你好，我是 mock')`),
+    8000,
+    'restored ChatApp with store state',
+  );
+  console.log('hot restore ChatApp keeps state ok');
 
   // 通过 agent eval 创建共享状态应用
   await chat.evaluate(`(() => {

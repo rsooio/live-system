@@ -84,11 +84,17 @@ agent 定义的 React 组件和普通运行时函数都在同一个 Node 上下�
 - 所有窗口天然共享同一个 `state`
 - agent 可以直接从 eval 里打开应用窗口并操作真实 DOM 做验证
 
-### 共享状态
+### 集中式状态管理
 
-- `state` 由 kernel 持久化到 SQLite，重启恢复
-- 组件通过 `useLive()` 订阅共享状态变化，通过 `updateLive(fn)` 修改并通知所有窗口
-- `useLive()` 同时驱动窗口热更新：eval 重新定义组件或新样式后，已打开的窗口自动更新
+运行时的 `liveStore` 是唯一状态中心，React 组件只订阅和渲染，不持有业务状态：
+
+- `liveStore.state`：持久状态（kernel 自动写入 SQLite，重启恢复）
+- `liveStore.session`：进程内临时状态（默认无记忆的对话 items/messages、输入、busy 等）
+- `liveStore.dispatch('模块/动作', ({ state, session }, payload) => {...})`：具名动作，执行后通知所有窗口
+- `liveStore.update(mutator)` / `liveStore.updateSession(mutator)` / `updateLive` / `updateSession`：简写入口
+- `useStore(selector?)`、`useLive()`、`useSession()`：React 订阅 hooks
+- `liveStore.log()` / `inspect()` / `stats()`：查看动作历史、状态和订阅情况，方便调试
+- ChatApp 本身是纯渲染组件，发送消息、流式更新、输入、busy、API Key 面板等逻辑都在运行时 action 函数里；组件重挂载、重定义或热更新时状态不会丢失，动作函数也可以单独热替换
 
 应用示例：
 
