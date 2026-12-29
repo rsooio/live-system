@@ -1,10 +1,14 @@
 // live runtime 的核心定义。整份文件在 globalThis 中作为普通脚本执行一次，
 // 之后所有修改都由 eval 直接对同一个全局作用域完成，系统自动保存代码与 state。
-// 运行时宿主是 NW.js：主进程(Node 上下文)拥有全部状态与 React 组件，窗口只是静态页面壳。
+// 运行时宿主是 NW.js：主进程(Node 上下文)拥有全部状态与 React 组件，后台页唯一 React root 用 portal 渲染所有窗口。
 
 // ---- 运行时依赖 ----
 
 var liveReact = await import('react');
+var liveRefresh = await import('react-refresh/runtime');
+var liveRefreshApi = liveRefresh.default && typeof liveRefresh.default.register === 'function' ? liveRefresh.default : liveRefresh;
+var liveTsModule = await import('typescript');
+var liveTs = liveTsModule.default || liveTsModule;
 var liveUnoCore = await import('@unocss/core');
 var liveUnoWind = await import('@unocss/preset-wind3');
 var liveUnoIcons = await import('@unocss/preset-icons');
@@ -414,18 +418,6 @@ function rebuildAppMap() {
   return map;
 }
 
-function resolveAppFn(value) {
-  if (typeof value !== 'function') return value;
-  const name = value.name;
-  if (!name) return value;
-  const current = globalThis[name];
-  if (current === value || typeof current !== 'function') return value;
-  for (const item of __kernel.definitionsList()) {
-    if (item.name === name) return current;
-  }
-  return value;
-}
-
 function defineApp(options) {
   const opts = options || {};
   const name = String(opts.name || '').trim();
@@ -462,8 +454,122 @@ function applyLiveStyles(win, css) {
   }
 }
 
+// 顶层函数/组件都只是 globalThis 上的定义；按定义名注册给 React Refresh，
+// 重定义同名组件时由 refresh 热替换，组件内部的 hooks 状态保留。
+// 组件签名从 TSX 源码里提取 hook 调用顺序，hook 结构变化时由 refresh 自动重新挂载。
+var refreshSignedTypes = new WeakSet();
+
+function findFirstFunctionNode(ts, node) {
+  if (!node) return null;
+  if (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node)
+  ) {
+    return node;
+  }
+  let found = null;
+  ts.forEachChild(node, (child) => {
+    if (!found) found = findFirstFunctionNode(ts, child);
+  });
+  return found;
+}
+
+function findDefinitionFunction(ts, source, name) {
+  const sf = ts.createSourceFile('live-signature.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.name.text === name) return stmt;
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === name && decl.initializer) {
+          return findFirstFunctionNode(ts, decl.initializer);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function collectDirectHooks(ts, fn) {
+  const hooks = [];
+  const body = fn.body;
+  if (!body) return hooks;
+  const visit = (node) => {
+    if (node !== fn && ts.isFunctionLike(node)) return;
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      let hook = '';
+      if (ts.isIdentifier(callee) && /^use[A-Z0-9]/.test(callee.text)) hook = callee.text;
+      else if (ts.isPropertyAccessExpression(callee) && /^use[A-Z0-9]/.test(callee.name.text)) hook = callee.name.text;
+      if (hook) hooks.push(hook);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return hooks;
+}
+
+function definitionHookKey(name, stack) {
+  if (stack.has(name)) return name;
+  const source = __kernel.definitionSource(name);
+  if (!source) return '';
+  const ts = liveTs;
+  if (!ts || typeof ts.createSourceFile !== 'function') return '';
+  stack.add(name);
+  try {
+    const fn = findDefinitionFunction(ts, source, name);
+    if (!fn) return '';
+    return collectDirectHooks(ts, fn)
+      .map((hook) => {
+        if (stack.has(hook)) return hook;
+        const hookSource = __kernel.definitionSource(hook);
+        if (!hookSource) return hook;
+        return hook + '(' + definitionHookKey(hook, stack) + ')';
+      })
+      .join(',');
+  } catch {
+    return '';
+  } finally {
+    stack.delete(name);
+  }
+}
+
+function syncRefreshComponents() {
+  const runtime = liveRefreshApi;
+  if (!runtime || typeof runtime.register !== 'function') return;
+  for (const item of __kernel.definitionsList()) {
+    const value = globalThis[item.name];
+    if (value == null) continue;
+    const likely = typeof runtime.isLikelyComponentType === 'function' && runtime.isLikelyComponentType(value);
+    const named = typeof value === 'function' && /^[A-Z]/.test(item.name);
+    if (!likely && !named) continue;
+    if (!refreshSignedTypes.has(value)) {
+      let key = '';
+      try {
+        key = definitionHookKey(item.name, new Set());
+      } catch {
+        key = '';
+      }
+      try {
+        if (typeof runtime.setSignature === 'function') runtime.setSignature(value, key, false);
+      } catch {
+        /* ignore */
+      }
+      refreshSignedTypes.add(value);
+    }
+    runtime.register(value, 'live:' + item.name);
+  }
+}
+
 async function refreshRuntimeUI() {
   if (typeof nw === 'undefined') return;
+  syncRefreshComponents();
+  try {
+    if (liveRefreshApi && typeof liveRefreshApi.performReactRefresh === 'function') liveRefreshApi.performReactRefresh();
+  } catch (error) {
+    console.error('[live] React Refresh 失败:', error && error.message ? error.message : error);
+  }
   const css = await unoCssText();
   liveStore.dispatch('ui/refresh');
   for (const win of [...liveWindows]) applyLiveStyles(win, css);
@@ -477,7 +583,7 @@ function LiveAppRoot(props) {
   if (!def) {
     return jsx('div', { class: 'p-6 text-sm text-slate-500' }, '应用不存在');
   }
-  const component = resolveAppFn(def.component);
+  const component = def.component;
   if (typeof component !== 'function') {
     return jsx('div', { class: 'p-6 text-sm text-slate-500' }, '应用缺少 component');
   }
@@ -503,24 +609,23 @@ async function openLiveWindow(rootName, options) {
   });
   await new Promise((resolve) => win.on('loaded', resolve));
   const pageWindow = win.window.window;
-  const ReactDOMClient = pageWindow.require('react-dom/client');
-  const container = pageWindow.document.getElementById('root');
+  const container = pageWindow.document.getElementById('root') || pageWindow.document.body;
   if (!container) throw new Error('页面缺少 #root');
+  if (!globalThis.__liveHost) throw new Error('React host 尚未挂载');
   try {
     pageWindow.document.title = opts.title || 'live runtime';
   } catch {
     /* ignore */
   }
   applyLiveStyles(win, await unoCssText());
-  const root = ReactDOMClient.createRoot(container);
-  root.render(jsx(LiveAppRoot, { name: rootName }));
+  const portalId = globalThis.__liveHost.addPortal(rootName, container, () => jsx(LiveAppRoot, { name: rootName }));
   liveWindows.add(win);
   win.on('closed', () => {
     liveWindows.delete(win);
     if (liveChatWindow === win) liveChatWindow = null;
     for (const [k, v] of liveAppWindows) if (v === win) liveAppWindows.delete(k);
     try {
-      root.unmount();
+      globalThis.__liveHost.removePortal(portalId);
     } catch {
       /* ignore */
     }
@@ -578,6 +683,7 @@ async function openApp(name, options) {
 
 async function boot() {
   if (typeof nw === 'undefined' || !nw || !nw.Window) return;
+  syncRefreshComponents();
   await openAgentWindow();
 }
 
@@ -1055,7 +1161,7 @@ function historyList() {
 }
 
 function getSystemPrompt() {
-  return `你是运行在 live runtime 中的编程 agent。整个系统只有一个持久全局作用域 globalThis；没有文件模块、没有 import/export、没有 define/save 工具。运行时宿主是 NW.js 桌面应用：主进程(Node 上下文)拥有全部状态和 React 组件，窗口只是静态页面壳，组件直接挂载到窗口里。
+  return `你是运行在 live runtime 中的编程 agent。整个系统只有一个持久全局作用域 globalThis；没有文件模块、没有 import/export、没有 define/save 工具。运行时宿主是 NW.js 桌面应用：主进程(Node 上下文)拥有全部状态和 React 组件，后台页唯一的 React root 用 portal 渲染所有窗口，窗口只是静态 DOM 容器。
 
 运行时约定：
 - 所有持久定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。每个定义会保留原始 TypeScript/TSX 源码（类型注解、注释、JSX），系统以完整源码快照保存应用。测试/验证代码里的临时变量尽量写在 async IIFE 或块作用域内，避免顶层 var 污染持久定义；也可以调用 removeDefs(["名字"]) 清理临时定义。
@@ -1092,7 +1198,7 @@ function getSystemPrompt() {
 - 应用规范：
   var myApp = defineApp({ name: 'my-app', title: '我的应用', component: MyView });
   component 必须是顶层函数/具名组件；只写组件和状态逻辑，不需要 routes/API/fetch；持久数据放 state，进程内界面/会话状态放 session，统一通过 action + liveStore 修改。
-  使用 openApp('my-app') 打开应用窗口；openAgentWindow() 打开或聚焦对话窗口；重新 eval 更新组件或 action 后，已打开的窗口会自动热更新样式和组件，store 数据保持不变。
+  使用 openApp('my-app') 打开应用窗口；openAgentWindow() 打开或聚焦对话窗口；重新 eval 更新组件或 action 后，已打开的窗口会自动热更新样式和组件，store 数据保持不变。React 组件就是普通顶层函数（大写名字）：重定义同名组件时由 React Refresh 热替换，hooks 结构不变则保留组件内部 state，hook 结构变化则自动重新挂载；不需要重新执行 defineApp。
   在回复里用 appUrl('my-app') 得到 live://apps/my-app 链接，用户点击即可打开应用窗口。
   样式直接用 UnoCSS wind 原子类，默认浅色简洁，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件。界面不要使用 emoji，图标用 Lucide 图标类（如 i-lucide-plus、i-lucide-flag、i-lucide-arrow-left）。
   应用顶栏可放「返回 Agent 对话」按钮：onClick={() => openAgentWindow()}。
@@ -1227,12 +1333,16 @@ function appVersions() {
 async function rollbackApp(revision) {
   const result = await __kernel.rollbackApp(revision);
   rebuildAppMap();
+  await refreshRuntimeUI();
   return result;
 }
 
 function removeDefs(names) {
   const removed = __kernel.deleteDefinitions(Array.isArray(names) ? names : [names]);
   rebuildAppMap();
+  if (typeof nw !== 'undefined') {
+    refreshRuntimeUI().catch(() => {});
+  }
   return removed;
 }
 

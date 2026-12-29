@@ -395,6 +395,51 @@ try {
   assert.equal(await appConn.evaluate(`document.querySelector('#root > div').className.includes('bg-sky-100')`), true);
   console.log('hot reload + live styles ok');
 
+  // React Refresh：重定义同名组件保留组件内部 useState 状态
+  const refreshViewCode = `function RefreshView() {
+  const [n, setN] = useState(0);
+  return (
+    <div class="flex flex-col gap-2 bg-white p-4 text-slate-900">
+      <div id="refresh-value">v1</div>
+      <div id="refresh-local">{String(n)}</div>
+      <button id="refresh-inc" onClick={() => setN(n + 1)}>+</button>
+    </div>
+  );
+}`;
+  await background.evaluate(`evalTool(${JSON.stringify({ code: refreshViewCode + `\nvar refreshApp = defineApp({ name: 'refresh', title: '刷新测试', component: RefreshView });\n'created'` })}).then((r) => r.slice(0, 80))`);
+  const beforeRefreshPages = (await listTargets(cdpPort)).filter((t) => t.type === 'page').map((t) => t.id);
+  await background.evaluate(`openApp('refresh')`);
+  const refreshConn = await waitFor(async () => {
+    const pages = (await listTargets(cdpPort)).filter((t) => t.type === 'page' && !beforeRefreshPages.includes(t.id));
+    for (const target of pages) {
+      const conn = await connectTarget(cdpPort, target.id);
+      try {
+        if (await conn.evaluate(`!!document.querySelector('#refresh-value')`)) {
+          connections.push(conn);
+          return conn;
+        }
+      } catch {
+        /* retry */
+      }
+      conn.close();
+    }
+    return null;
+  }, 10000, 'refresh app window');
+  await refreshConn.evaluate(`document.querySelector('#refresh-inc').click(); true`);
+  await waitFor(() => refreshConn.evaluate(`document.querySelector('#refresh-local')?.textContent === '1'`), 5000, 'refresh local state 1');
+  await refreshConn.evaluate(`document.querySelector('#refresh-inc').click(); true`);
+  await waitFor(() => refreshConn.evaluate(`document.querySelector('#refresh-local')?.textContent === '2'`), 5000, 'refresh local state 2');
+  const refreshViewCode2 = refreshViewCode.replace('>v1<', '>v2<');
+  await background.evaluate(`evalTool(${JSON.stringify({ code: refreshViewCode2 })}).then((r) => r.slice(0, 80))`);
+  await waitFor(
+    async () =>
+      (await refreshConn.evaluate(`document.querySelector('#refresh-value')?.textContent`)) === 'v2' &&
+      (await refreshConn.evaluate(`document.querySelector('#refresh-local')?.textContent`)) === '2',
+    8000,
+    'React Refresh preserves component state',
+  );
+  console.log('react refresh preserves component state ok');
+
   // 重启：默认无记忆（对话清空），但应用定义和 state 持久化
   for (const conn of connections.splice(0)) conn.close();
   await nw.stop();

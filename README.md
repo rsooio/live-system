@@ -6,8 +6,9 @@
 - 顶层 `var` / `function` 声明直接成为全局定义，可随时重定义
 - agent 只用三个工具：`eval`、`search`、`read`
 - 工具实现、agent 循环、界面组件本身也是全局定义
-- 主进程(Node 上下文)拥有全部状态和 React 组件；窗口只是静态页面壳
+- 主进程(Node 上下文)拥有全部状态和 React 组件；后台页唯一的 React root 用 portal 渲染所有窗口
 - 所有窗口共享同一份状态和组件，不需要 HTTP、端口或 IPC
+- React 组件就是普通顶层函数；重定义同名组件由 React Refresh 热替换
 - 代码定义和 `state` 自动保存到 SQLite
 
 ## 运行
@@ -44,7 +45,7 @@ npm test
 
 - `test/smoke.ts`：kernel 冒烟测试（全局定义、快照、回滚、自动保存、恢复）
 - `test/vm.ts`：不使用 inspector 的 vm 求值后端测试
-- `test/nw.mjs`：NW.js 端到端测试（首页、预设 prompt、API Key 面板、聊天、agent 创建应用、`live://` 链接打开应用窗口、多窗口共享状态、热更新、重启持久化与默认无记忆）
+- `test/nw.mjs`：NW.js 端到端测试（首页、预设 prompt、API Key 面板、聊天、agent 创建应用、`live://` 链接打开应用窗口、多窗口共享状态、React Refresh 热更新、重启持久化与默认无记忆）
 
 Linux 下 NW 测试通过 `xvfb-run` 无头运行；需要 `xvfb-run`。
 
@@ -60,10 +61,11 @@ Kernel（src/kernel.ts，框架无关）
 
 NW.js 主进程（src/nw-main.js，Node 上下文）
 ├── 加载 seed/core.tsx（第一份定义）
-├── React / React hooks / UnoCSS / Lucide 图标
+├── React / React Refresh / React hooks / UnoCSS / Lucide 图标
 ├── 共享状态与响应式：state + useLive() + updateLive()
-├── 窗口管理：nw.Window.open('src/window.html') + 页面 require('react-dom/client')
-└── 窗口页面（src/window.html）只是 <div id="root"></div> 静态壳
+├── 唯一 React root（src/host.tsx）挂在后台页隐藏 DOM
+├── 窗口管理：nw.Window.open('src/window.html') 后登记为 portal 目标
+└── 窗口页面（src/window.html）只是 <div id="root"></div> 静态壳，不加载 react-dom
 
 globalThis（唯一持久作用域）
 ├── state                     ← 共享实时状态 + 唯一持久数据根
@@ -77,7 +79,7 @@ globalThis（唯一持久作用域）
 
 ### 为什么不需要 HTTP / IPC
 
-agent 定义的 React 组件和普通运行时函数都在同一个 Node 上下文里。窗口中的 React root 由主进程通过页面的 `require('react-dom/client')` 创建，渲染的是主进程里的组件对象。组件闭包直接读取和修改运行时 `globalThis` / `state`，所以：
+agent 定义的 React 组件和普通运行时函数都在同一个 Node 上下文里。后台页中挂载唯一的 React root，每个窗口只是该 root 的一个 `createPortal` 目标，渲染的是 globalThis 里的组件对象；窗口页面不需要 Node `require` 或自己的 ReactDOM。组件闭包直接读取和修改运行时 `globalThis` / `state`，所以：
 
 - 不需要为应用写后端 API、路由、fetch 或客户端脚本
 - 不需要端口和跨进程同步
@@ -128,6 +130,7 @@ var counterApp = defineApp({ name: 'counter', title: '计数器', component: Cou
 - 内核把 TSX 转成经典 `jsx(Fragment)` 工厂调用
 - seed 定义 `jsx` 适配器：把 `class` 转成 `className`、`for` 转成 `htmlFor` 等，再调用 `React.createElement`
 - 全局注入 React hooks：`useState`、`useEffect`、`useRef`、`useMemo`、`useCallback`、`useReducer`、`useContext`、`useLayoutEffect`、`useId`、`useSyncExternalStore`
+- React 组件与普通函数一致：顶层函数/变量直接定义在 globalThis；每次 eval/回滚后按定义名注册到 `react-refresh/runtime` 并执行 `performReactRefresh()`。hooks 结构不变时只更新实现并保留组件内部 state；从 TSX 源码提取 hook 签名，hooks 结构变化时自动重新挂载
 - 输入控件使用 `value` + `onChange`；需要 DOM 时用 React ref，不要直接访问浏览器 `window`/`document`
 
 ### Kernel 的 vm 求值后端
@@ -145,8 +148,8 @@ NW.js 主进程里 `node:inspector` 的 `Runtime.evaluate` 不会返回；kernel
 
 ### 运行时依赖
 
-- 生产依赖：`react`、`react-dom`、`@unocss/core`、`@unocss/preset-wind3`、`@unocss/preset-icons`、`@iconify-json/lucide`、`typescript`
-- 构建时用 `esbuild` 把 UnoCSS / 图标运行时打成 `dist/runtime-deps.cjs`，避免 NW.js 主进程加载 ESM 包时的 `import.meta.url` 崩溃问题
+- 生产依赖：`react`、`react-dom`、`react-refresh`、`@unocss/core`、`@unocss/preset-wind3`、`@unocss/preset-icons`、`@iconify-json/lucide`、`typescript`
+- 构建时用 `esbuild` 把 UnoCSS / 图标 / React Refresh 运行时打成 `dist/runtime-deps.cjs`，避免 NW.js 主进程加载 ESM 包时的 `import.meta.url` 崩溃问题；`src/host.tsx` 单独打包为 `dist/host.cjs`（react/react-dom external，与 seed 共享同一实例）
 - NW.js 运行时在 `devDependencies`（开发/测试用）
 
 ### 持久化
@@ -171,11 +174,12 @@ NW.js 主进程里 `node:inspector` 的 `Runtime.evaluate` 不会返回；kernel
 | 路径 | 说明 |
 |---|---|
 | `src/kernel.ts` | 宿主内核：全局执行、TSX 转换、源码快照、SQLite、vm/inspector 求值 |
-| `src/nw-main.js` | NW.js 主进程入口：加载 kernel/seed，启动窗口 |
-| `src/window.html` | 窗口静态页面壳 |
+| `src/nw-main.js` | NW.js 主进程入口：加载 kernel/seed，注入 React Refresh，挂载 host，启动窗口 |
+| `src/host.tsx` | 唯一的 React root：后台页隐藏 DOM 挂载，管理窗口 portal、错误边界 |
+| `src/window.html` | 窗口静态页面壳，仅作为 portal 容器 |
 | `src/main.ts` | 命令行 REPL 入口 |
-| `seed/core.tsx` | 全部运行时定义：agent 工具/循环、共享状态、React 适配、UnoCSS、窗口管理、ChatApp、预设 prompts |
-| `scripts/build-runtime.mjs` | 编译 kernel/main，并把运行时依赖打包为 `dist/runtime-deps.cjs` |
+| `seed/core.tsx` | 全部运行时定义：agent 工具/循环、共享状态、React 适配、React Refresh 注册、UnoCSS、窗口管理、ChatApp、预设 prompts |
+| `scripts/build-runtime.mjs` | 编译 kernel/main/host，并把运行时依赖打包为 `dist/runtime-deps.cjs` |
 | `scripts/cdp.mjs` | 测试/调试用的最小 CDP 客户端 |
 | `test/smoke.ts` | kernel 持久化/回滚/恢复测试 |
 | `test/vm.ts` | vm 求值后端测试 |

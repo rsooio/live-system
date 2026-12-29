@@ -27,6 +27,8 @@ console.log = (...args) => {
 // 预打包的运行时 ESM 依赖（NW.js 主进程的 require(esm) 对 import.meta.url 有兼容问题）
 dbg('start', appRoot, dataDir);
 const runtimeDeps = require(path.join(appRoot, 'dist', 'runtime-deps.cjs'));
+// React Refresh 必须在 react-dom 加载前注入全局 hook。
+runtimeDeps.reactRefresh.injectIntoGlobalHook(globalThis);
 dbg('deps loaded');
 const { Kernel } = require(path.join(appRoot, 'dist', 'kernel.mjs'));
 dbg('kernel loaded');
@@ -40,6 +42,7 @@ const kernel = new Kernel({
     '@unocss/preset-wind3': runtimeDeps.unoWind,
     '@unocss/preset-icons': runtimeDeps.unoIcons,
     '@iconify-json/lucide/icons.json': { default: runtimeDeps.lucideIcons },
+    'react-refresh/runtime': runtimeDeps.reactRefresh,
   },
 });
 
@@ -55,6 +58,10 @@ const kernel = new Kernel({
     } else {
       console.log('[runtime] restored ' + dataDir);
     }
+    // 在后台页隐藏 DOM 中挂载唯一的 React root，所有可见窗口都是 portal。
+    const host = require(path.join(appRoot, 'dist', 'host.cjs'));
+    host.mountHost();
+    dbg('host mounted');
     kernel.startAutoSave();
     process.on('exit', () => {
       try {
