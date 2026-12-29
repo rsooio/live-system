@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { build } from 'esbuild';
 
@@ -40,7 +40,8 @@ export { default as lucideIcons } from '@iconify-json/lucide/icons.json' with { 
   platform: 'node',
   format: 'cjs',
   outfile: depsOut,
-  define: { 'import.meta.url': JSON.stringify(pathToFileURL(depsOut).href) },
+  banner: { js: "const __importMetaUrl = require('node:url').pathToFileURL(__filename).href;" },
+  define: { 'import.meta.url': '__importMetaUrl' },
   logLevel: 'warning',
 });
 console.log('built dist/runtime-deps.cjs');
