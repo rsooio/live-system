@@ -44,7 +44,6 @@ npm test
 包含：
 
 - `test/smoke.ts`：kernel 冒烟测试（全局定义、快照、回滚、自动保存、恢复）
-- `test/vm.ts`：不使用 inspector 的 vm 求值后端测试
 - `test/nw.mjs`：NW.js 端到端测试（首页、预设 prompt、API Key 面板、聊天、agent 创建应用、`live://` 链接打开应用窗口、多窗口共享状态、React Refresh 热更新、重启持久化与默认无记忆）
 
 Linux 下 NW 测试通过 `xvfb-run` 无头运行；需要 `xvfb-run`。
@@ -54,7 +53,7 @@ Linux 下 NW 测试通过 `xvfb-run` 无头运行；需要 `xvfb-run`。
 ```text
 Kernel（src/kernel.ts，框架无关）
 ├── 创建 state（挂到 globalThis.state）
-├── 单作用域求值：evaluator: 'vm'（node:vm + TS AST 重写），不依赖 node:inspector
+├── 单作用域求值：node:vm + TS AST 重写
 ├── 通用 TS/TSX 编译：typescript.transpileModule，JSX -> jsx / Fragment 工厂
 ├── 快照保留完整 TS/TSX 原始源码，SQLite 持久化
 └── 自动捕获全局定义并保存 image
@@ -95,7 +94,6 @@ agent 定义的 React 组件和普通运行时函数都在同一个 Node 上下�
 - `liveStore.dispatch('模块/动作', ({ state, session }, payload) => {...})`：具名动作，执行后通知所有窗口
 - `liveStore.update(mutator)` / `liveStore.updateSession(mutator)` / `updateLive` / `updateSession`：简写入口
 - `useStore(selector?)`、`useLive()`、`useSession()`：React 订阅 hooks
-- `liveStore.log()` / `inspect()` / `stats()`：查看动作历史、状态和订阅情况，方便调试
 - ChatApp 本身是纯渲染组件，发送消息、流式更新、输入、busy、API Key 面板等逻辑都在运行时 action 函数里；组件重挂载、重定义或热更新时状态不会丢失，动作函数也可以单独热替换
 
 应用示例：
@@ -123,19 +121,20 @@ var counterApp = defineApp({ name: 'counter', title: '计数器', component: Cou
 
 ### 默认无记忆
 
-对话消息默认只存在当前进程内存（`sessionMessages()` / `globalThis.__liveSession`），关闭应用后清空；应用定义、`state` 和快照仍然持久化。首页预设选项「添加多对话功能」会要求 agent 把对话保存进 `state` 并修改 `ChatApp` / `ask` / `historyList`。
+对话消息默认只存在当前进程内存（`sessionMessages()` / `globalThis.__liveSession`），关闭应用后清空；应用定义、`state` 和快照仍然持久化。首页预设选项「添加多对话功能」会要求 agent 把对话保存进 `state` 并修改 `ChatApp` / `ask`。
 
 ### JSX / React 适配
 
+- 聊天 Markdown 使用 `marked` 渲染；窗口错误边界使用 `react-error-boundary`
 - 内核把 TSX 转成经典 `jsx(Fragment)` 工厂调用
 - seed 定义 `jsx` 适配器：把 `class` 转成 `className`、`for` 转成 `htmlFor` 等，再调用 `React.createElement`
 - 全局注入 React hooks：`useState`、`useEffect`、`useRef`、`useMemo`、`useCallback`、`useReducer`、`useContext`、`useLayoutEffect`、`useId`、`useSyncExternalStore`
-- React 组件与普通函数一致：顶层函数/变量直接定义在 globalThis；每次 eval/回滚后按定义名注册到 `react-refresh/runtime` 并执行 `performReactRefresh()`。hooks 结构不变时只更新实现并保留组件内部 state；从 TSX 源码提取 hook 签名，hooks 结构变化时自动重新挂载
+- React 组件与普通函数一致：顶层函数/变量直接定义在 globalThis；每次 eval/回滚后按定义名注册到 `react-refresh/runtime` 并执行 `performReactRefresh()`。hooks 结构不变时只更新实现并保留组件内部 state；源码 hook 签名变化时自动重新挂载
 - 输入控件使用 `value` + `onChange`；需要 DOM 时用 React ref，不要直接访问浏览器 `window`/`document`
 
-### Kernel 的 vm 求值后端
+### Kernel 求值
 
-NW.js 主进程里 `node:inspector` 的 `Runtime.evaluate` 不会返回；kernel 使用 `evaluator: 'vm'`：
+kernel 直接在 Node 主上下文中通过 `node:vm` 执行：
 
 - 代码包进 `(async () => { ... })()` 执行，原生支持顶层 `await`
 - TypeScript AST 把顶层 `var` / `function` 改为全局赋值，保持单作用域、全局更新和闭包可见性
@@ -144,12 +143,11 @@ NW.js 主进程里 `node:inspector` 的 `Runtime.evaluate` 不会返回；kernel
 - 模块加载基于 `require`（`node:` 内置模块、本地文件、JSON、npm 包）
 - 代码编译统一使用 `typescript.transpileModule`
 
-`evaluator: 'inspector'` 仍保留给普通 Node CLI 环境。
 
 ### 运行时依赖
 
-- 生产依赖：`react`、`react-dom`、`react-refresh`、`@unocss/core`、`@unocss/preset-wind3`、`@unocss/preset-icons`、`@iconify-json/lucide`、`typescript`
-- 构建时用 `esbuild` 把 UnoCSS / 图标 / React Refresh 运行时打成 `dist/runtime-deps.cjs`，避免 NW.js 主进程加载 ESM 包时的 `import.meta.url` 崩溃问题；`src/host.tsx` 单独打包为 `dist/host.cjs`（react/react-dom external，与 seed 共享同一实例）
+- 生产依赖：`react`、`react-dom`、`react-refresh`、`react-error-boundary`、`marked`、`@unocss/core`、`@unocss/preset-wind3`、`@unocss/preset-icons`、`@iconify-json/lucide`、`typescript`
+- 构建时用 `esbuild` 把内核、host 和运行时依赖打成 CJS（`dist/kernel.cjs`、`dist/host.cjs`、`dist/runtime-deps.cjs`）
 - NW.js 运行时在 `devDependencies`（开发/测试用）
 
 ### 持久化
@@ -158,7 +156,7 @@ NW.js 主进程里 `node:inspector` 的 `Runtime.evaluate` 不会返回；kernel
 
 - `meta`：`current_revision` / `working_source`
 - `snapshots`：完整 TS/TSX 源码快照（保留类型注解和注释）
-- `runtime_state`：独立编码的 `state`
+- `runtime_state`：JSON 编码的 `state`
 
 每次 eval 更新 working，不产生历史快照；`ask` 回合结束自动生成快照（仅源码变化时），也可用 `snapshot(note?)` 手动打点；`rollbackApp(revision?)` 只回滚应用源码，不改 `state`。
 
@@ -173,16 +171,15 @@ NW.js 主进程里 `node:inspector` 的 `Runtime.evaluate` 不会返回；kernel
 
 | 路径 | 说明 |
 |---|---|
-| `src/kernel.ts` | 宿主内核：全局执行、TSX 转换、源码快照、SQLite、vm/inspector 求值 |
+| `src/kernel.ts` | 宿主内核：全局执行、TSX 转换、源码快照、SQLite、vm 求值 |
 | `src/nw-main.js` | NW.js 主进程入口：加载 kernel/seed，注入 React Refresh，挂载 host，启动窗口 |
 | `src/host.tsx` | 唯一的 React root：后台页隐藏 DOM 挂载，管理窗口 portal、错误边界 |
 | `src/window.html` | 窗口静态页面壳，仅作为 portal 容器 |
 | `src/main.ts` | 命令行 REPL 入口 |
 | `seed/core.tsx` | 全部运行时定义：agent 工具/循环、共享状态、React 适配、React Refresh 注册、UnoCSS、窗口管理、ChatApp、预设 prompts |
-| `scripts/build-runtime.mjs` | 编译 kernel/main/host，并把运行时依赖打包为 `dist/runtime-deps.cjs` |
+| `scripts/build-runtime.mjs` | 用 esbuild 生成 kernel/host/runtime-deps 三个 CJS 产物 |
 | `scripts/cdp.mjs` | 测试/调试用的最小 CDP 客户端 |
 | `test/smoke.ts` | kernel 持久化/回滚/恢复测试 |
-| `test/vm.ts` | vm 求值后端测试 |
 | `test/nw.mjs` | NW.js 端到端测试 |
 | `workspace/runtime.db` | 本地持久化数据库（已忽略） |
 | `archive/` | 历史版本数据库存档（已忽略） |

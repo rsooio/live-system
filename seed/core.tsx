@@ -7,8 +7,26 @@
 var liveReact = await import('react');
 var liveRefresh = await import('react-refresh/runtime');
 var liveRefreshApi = liveRefresh.default && typeof liveRefresh.default.register === 'function' ? liveRefresh.default : liveRefresh;
-var liveTsModule = await import('typescript');
-var liveTs = liveTsModule.default || liveTsModule;
+var liveMarkedModule = await import('marked');
+var liveMarked = liveMarkedModule.marked || liveMarkedModule.default || liveMarkedModule;
+liveMarked.use({
+  extensions: [
+    {
+      name: 'liveLink',
+      level: 'inline',
+      start(src) {
+        return src.indexOf('live://');
+      },
+      tokenizer(src) {
+        const match = /^live:\/\/[^\s<>"'`)]+/.exec(src);
+        if (match) return { type: 'liveLink', raw: match[0], href: match[0], text: match[0] };
+      },
+      renderer(token) {
+        return `<a href="${token.href}">${token.text}</a>`;
+      },
+    },
+  ],
+});
 var liveUnoCore = await import('@unocss/core');
 var liveUnoWind = await import('@unocss/preset-wind3');
 var liveUnoIcons = await import('@unocss/preset-icons');
@@ -258,55 +276,26 @@ function sessionState() {
 
 var liveStore = (() => {
   const listeners = new Set();
-  const actionLog = [];
   let version = 0;
-
   function getSession() {
     return sessionState();
   }
-
-  function getSnapshot() {
-    return version;
-  }
-
-  function subscribe(listener) {
-    listeners.add(listener);
-    return () => listeners.delete(listener);
-  }
-
   function flush() {
     version++;
     for (const fn of [...listeners]) {
       try {
         fn();
       } catch {
-        /* 单个订阅者错误不影响其他窗口 */
+        /* ignore subscriber errors */
       }
     }
   }
-
-  function pushLog(name, payload) {
-    actionLog.push({ at: Date.now(), name: String(name || 'update'), payload });
-    if (actionLog.length > 300) actionLog.shift();
-  }
-
   function dispatch(name, updater, payload) {
     const session = getSession();
     const result = typeof updater === 'function' ? updater({ state, session }, payload) : undefined;
-    pushLog(name, payload);
     flush();
     return result;
   }
-
-  function update(mutator, name) {
-    return dispatch(name || 'state/update', () => (typeof mutator === 'function' ? mutator(state) : undefined));
-  }
-
-  function updateSession(mutator, name) {
-    const session = getSession();
-    return dispatch(name || 'session/update', () => (typeof mutator === 'function' ? mutator(session) : undefined));
-  }
-
   return {
     get state() {
       return state;
@@ -314,34 +303,17 @@ var liveStore = (() => {
     get session() {
       return getSession();
     },
-    getSnapshot,
-    subscribe,
+    getSnapshot: () => version,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     dispatch,
-    update,
-    updateSession,
-    log() {
-      return actionLog.slice();
+    update(mutator) {
+      return dispatch('state/update', () => (typeof mutator === 'function' ? mutator(state) : undefined));
     },
-    clearLog() {
-      actionLog.length = 0;
-    },
-    inspect() {
-      return {
-        version,
-        listeners: listeners.size,
-        state,
-        session: getSession(),
-        recentActions: actionLog.slice(-20),
-      };
-    },
-    stats() {
-      return {
-        version,
-        listeners: listeners.size,
-        actions: actionLog.length,
-        stateKeys: Object.keys(state),
-        sessionKeys: Object.keys(getSession()),
-      };
+    updateSession(mutator) {
+      return dispatch('session/update', () => (typeof mutator === 'function' ? mutator(getSession()) : undefined));
     },
   };
 })();
@@ -380,11 +352,24 @@ var LIVE_BASE_CSS =
   'p,figure,blockquote,pre,hr{margin:0}' +
   'ul,ol{margin:0;padding:0;list-style:none}' +
   'a{color:inherit;text-decoration:inherit}' +
-  '.chat-md ul,.chat-md ol{padding-left:1.25rem}' +
-  '.chat-md ul{list-style:disc}' +
-  '.chat-md ol{list-style:decimal}' +
   'button,input,textarea{font:inherit;color:inherit;background:transparent;border:0;padding:0;margin:0}' +
-  'button{cursor:pointer}button:disabled{cursor:default}';
+  'button{cursor:pointer}button:disabled{cursor:default}' +
+  '.chat-md h1{font-size:20px;font-weight:600;margin:0}' +
+  '.chat-md h2{font-size:17px;font-weight:600;margin:0}' +
+  '.chat-md h3,.chat-md h4{font-size:15px;font-weight:600;margin:0}' +
+  '.chat-md p{margin:0}' +
+  '.chat-md ul,.chat-md ol{margin:0;padding-left:20px}' +
+  '.chat-md ul{list-style:disc}.chat-md ol{list-style:decimal}' +
+  '.chat-md li{margin:2px 0}' +
+  '.chat-md a{color:#2563eb;text-decoration:underline}' +
+  '.chat-md code{background:#f1f5f9;border-radius:4px;padding:1px 4px;font-size:13px;font-family:ui-monospace,monospace}' +
+  '.chat-md pre{background:#0f172a;color:#f8fafc;border-radius:12px;padding:16px;overflow-x:auto;font-size:12px;line-height:1.6}' +
+  '.chat-md pre code{background:transparent;padding:0;color:inherit}' +
+  '.chat-md blockquote{border-left:2px solid #cbd5e1;padding-left:12px;color:#475569}' +
+  '.chat-md table{border-collapse:collapse;width:100%;font-size:14px}' +
+  '.chat-md th,.chat-md td{border:1px solid #e2e8f0;padding:6px 10px;text-align:left}' +
+  '.chat-md th{background:#f8fafc;font-weight:500}' +
+  '.chat-md hr{border:0;border-top:1px solid #e2e8f0}';
 
 var unoGenerator = await liveUnoCore.createGenerator({
   presets: [
@@ -407,22 +392,20 @@ async function unoCssText() {
 // ---- 应用注册与 NW.js 窗口 ----
 
 var WINDOW_HTML = 'src/window.html';
-var liveWindows = new Set();
-var liveChatWindow = null;
-var liveAppWindows = new Map();
+var liveWindows = new Map();
 
-function liveAppMap() {
-  return (globalThis.__liveApps ||= new Map());
+function findLiveWindow(name) {
+  for (const [win, info] of liveWindows) if (info.name === name) return win;
+  return null;
 }
 
-function rebuildAppMap() {
+function liveAppMap() {
   const map = new Map();
   for (const name of Object.getOwnPropertyNames(globalThis)) {
     if (name.startsWith('__') || name === 'state' || name === '__kernel') continue;
     const value = globalThis[name];
     if (value && typeof value === 'object' && value.__liveApp) map.set(value.name, value);
   }
-  globalThis.__liveApps = map;
   return map;
 }
 
@@ -432,15 +415,7 @@ function defineApp(options) {
   if (!/^[a-z0-9][a-z0-9-]*$/i.test(name)) {
     throw new Error('defineApp 需要合法的 name（字母、数字、连字符）');
   }
-  const def = {
-    ...opts,
-    name,
-    title: opts.title ? String(opts.title) : name,
-    __liveApp: true,
-  };
-  const map = liveAppMap();
-  map.set(name, def);
-  return def;
+  return { ...opts, name, title: opts.title ? String(opts.title) : name, __liveApp: true };
 }
 
 function appUrl(name) {
@@ -462,85 +437,16 @@ function applyLiveStyles(win, css) {
   }
 }
 
-// 顶层函数/组件都只是 globalThis 上的定义；按定义名注册给 React Refresh，
-// 重定义同名组件时由 refresh 热替换，组件内部的 hooks 状态保留。
-// 组件签名从 TSX 源码里提取 hook 调用顺序，hook 结构变化时由 refresh 自动重新挂载。
 var refreshSignedTypes = new WeakSet();
 
-function findFirstFunctionNode(ts, node) {
-  if (!node) return null;
-  if (
-    ts.isFunctionDeclaration(node) ||
-    ts.isFunctionExpression(node) ||
-    ts.isArrowFunction(node) ||
-    ts.isMethodDeclaration(node)
-  ) {
-    return node;
-  }
-  let found = null;
-  ts.forEachChild(node, (child) => {
-    if (!found) found = findFirstFunctionNode(ts, child);
-  });
-  return found;
-}
-
-function findDefinitionFunction(ts, source, name) {
-  const sf = ts.createSourceFile('live-signature.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.name.text === name) return stmt;
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.name.text === name && decl.initializer) {
-          return findFirstFunctionNode(ts, decl.initializer);
-        }
-      }
-    }
-  }
-  return null;
-}
-
-function collectDirectHooks(ts, fn) {
-  const hooks = [];
-  const body = fn.body;
-  if (!body) return hooks;
-  const visit = (node) => {
-    if (node !== fn && ts.isFunctionLike(node)) return;
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression;
-      let hook = '';
-      if (ts.isIdentifier(callee) && /^use[A-Z0-9]/.test(callee.text)) hook = callee.text;
-      else if (ts.isPropertyAccessExpression(callee) && /^use[A-Z0-9]/.test(callee.name.text)) hook = callee.name.text;
-      if (hook) hooks.push(hook);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(body);
-  return hooks;
-}
-
-function definitionHookKey(name, stack) {
-  if (stack.has(name)) return name;
+function hookSignature(name) {
   const source = __kernel.definitionSource(name);
   if (!source) return '';
-  const ts = liveTs;
-  if (!ts || typeof ts.createSourceFile !== 'function') return '';
-  stack.add(name);
-  try {
-    const fn = findDefinitionFunction(ts, source, name);
-    if (!fn) return '';
-    return collectDirectHooks(ts, fn)
-      .map((hook) => {
-        if (stack.has(hook)) return hook;
-        const hookSource = __kernel.definitionSource(hook);
-        if (!hookSource) return hook;
-        return hook + '(' + definitionHookKey(hook, stack) + ')';
-      })
-      .join(',');
-  } catch {
-    return '';
-  } finally {
-    stack.delete(name);
-  }
+  const hooks = [];
+  const re = /\b(use[A-Z][A-Za-z0-9_]*)\s*\(/g;
+  let match;
+  while ((match = re.exec(source))) hooks.push(match[1]);
+  return hooks.join(',');
 }
 
 function syncRefreshComponents() {
@@ -553,14 +459,8 @@ function syncRefreshComponents() {
     const named = typeof value === 'function' && /^[A-Z]/.test(item.name);
     if (!likely && !named) continue;
     if (!refreshSignedTypes.has(value)) {
-      let key = '';
       try {
-        key = definitionHookKey(item.name, new Set());
-      } catch {
-        key = '';
-      }
-      try {
-        if (typeof runtime.setSignature === 'function') runtime.setSignature(value, key, false);
+        if (typeof runtime.setSignature === 'function') runtime.setSignature(value, hookSignature(item.name), false);
       } catch {
         /* ignore */
       }
@@ -580,7 +480,7 @@ async function refreshRuntimeUI() {
   }
   const css = await unoCssText();
   liveStore.dispatch('ui/refresh');
-  for (const win of [...liveWindows]) applyLiveStyles(win, css);
+  for (const win of liveWindows.keys()) applyLiveStyles(win, css);
 }
 
 function LiveAppRoot(props) {
@@ -588,14 +488,11 @@ function LiveAppRoot(props) {
   const name = props && props.name;
   if (name === 'chat') return jsx(ChatApp, null);
   const def = liveAppMap().get(name);
-  if (!def) {
-    return jsx('div', { class: 'p-6 text-sm text-slate-500' }, '应用不存在');
-  }
-  const component = def.component;
-  if (typeof component !== 'function') {
+  if (!def) return jsx('div', { class: 'p-6 text-sm text-slate-500' }, '应用不存在');
+  if (typeof def.component !== 'function') {
     return jsx('div', { class: 'p-6 text-sm text-slate-500' }, '应用缺少 component');
   }
-  return jsx(component, null);
+  return jsx(def.component, null);
 }
 
 async function openLiveWindow(rootName, options) {
@@ -626,17 +523,15 @@ async function openLiveWindow(rootName, options) {
     /* ignore */
   }
   applyLiveStyles(win, await unoCssText());
-  const portalId = globalThis.__liveHost.addPortal(rootName, container, () => jsx(LiveAppRoot, { name: rootName }));
-  liveWindows.add(win);
+  const portalId = __liveHost.addPortal(rootName, container, () => jsx(LiveAppRoot, { name: rootName }));
+  liveWindows.set(win, { portalId, name: rootName });
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     liveWindows.delete(win);
-    if (liveChatWindow === win) liveChatWindow = null;
-    for (const [k, v] of liveAppWindows) if (v === win) liveAppWindows.delete(k);
     try {
-      globalThis.__liveHost.removePortal(portalId);
+      __liveHost.removePortal(portalId);
     } catch {
       /* ignore */
     }
@@ -647,33 +542,8 @@ async function openLiveWindow(rootName, options) {
 }
 
 async function openAgentWindow(options) {
-  if (liveChatWindow) {
-    try {
-      liveChatWindow.show();
-      liveChatWindow.focus();
-      return liveChatWindow;
-    } catch {
-      /* 窗口已关闭 */
-    }
-  }
-  const win = await openLiveWindow('chat', {
-    title: 'live runtime',
-    width: 1060,
-    height: 780,
-    minWidth: 720,
-    minHeight: 520,
-    ...(options || {}),
-  });
-  liveChatWindow = win;
-  return win;
-}
-
-async function openApp(name, options) {
-  const appName = String(name || '');
-  const def = liveAppMap().get(appName);
-  if (!def) throw new Error('找不到应用: ' + appName);
-  const existing = liveAppWindows.get(appName);
-  if (existing && !(options && options.newWindow)) {
+  const existing = findLiveWindow('chat');
+  if (existing) {
     try {
       existing.show();
       existing.focus();
@@ -682,7 +552,33 @@ async function openApp(name, options) {
       /* 窗口已关闭 */
     }
   }
-  const win = await openLiveWindow(appName, {
+  return openLiveWindow('chat', {
+    title: 'live runtime',
+    width: 1060,
+    height: 780,
+    minWidth: 720,
+    minHeight: 520,
+    ...(options || {}),
+  });
+}
+
+async function openApp(name, options) {
+  const appName = String(name || '');
+  const def = liveAppMap().get(appName);
+  if (!def) throw new Error('找不到应用: ' + appName);
+  if (!(options && options.newWindow)) {
+    const existing = findLiveWindow(appName);
+    if (existing) {
+      try {
+        existing.show();
+        existing.focus();
+        return existing;
+      } catch {
+        /* 窗口已关闭 */
+      }
+    }
+  }
+  return openLiveWindow(appName, {
     title: def.title || appName,
     width: 920,
     height: 720,
@@ -690,8 +586,6 @@ async function openApp(name, options) {
     minHeight: 320,
     ...(options || {}),
   });
-  if (!(options && options.newWindow)) liveAppWindows.set(appName, win);
-  return win;
 }
 
 async function boot() {
@@ -852,286 +746,29 @@ async function chatSend() {
   }
 }
 
-// ---- 对话 Markdown 渲染（轻量实现，不引入外部依赖） ----
+// ---- 对话 Markdown 渲染（marked） ----
 
-function renderChatLink(key, url, label) {
+function renderChatHtml(text) {
+  const html = liveMarked.parse(String(text == null ? '' : text), { gfm: true, breaks: true });
+  return { __html: typeof html === 'string' ? html : '' };
+}
+
+function onChatMarkdownClick(event) {
+  const target = event.target && event.target.closest ? event.target.closest('a') : null;
+  if (!target) return;
+  const url = target.getAttribute('href') || '';
+  if (!url) return;
+  event.preventDefault();
   if (url.startsWith('live://')) {
-    return jsx(
-      'a',
-      {
-        key,
-        class: 'break-all text-blue-600 underline',
-        href: url,
-        onClick: (event) => {
-          event.preventDefault();
-          const matched = /^live:\/\/apps\/([^/?#]+)/.exec(url);
-          if (matched) Promise.resolve(openApp(decodeURIComponent(matched[1]))).catch(() => {});
-        },
-      },
-      label || url,
-    );
-  }
-  return jsx(
-    'a',
-    {
-      key,
-      class: 'break-all text-blue-600 underline',
-      href: url,
-      onClick: (event) => {
-        event.preventDefault();
-        try {
-          if (typeof nw !== 'undefined' && nw.Shell && nw.Shell.openExternal) nw.Shell.openExternal(url);
-        } catch {
-          /* ignore */
-        }
-      },
-    },
-    label || url,
-  );
-}
-
-function renderChatInline(text, keyPrefix) {
-  const prefix = keyPrefix || 'i';
-  const tokenRe = /(\[[^\]\n]+\]\((?:live:\/\/|https?:\/\/)[^)\s]+\)|\*\*[^\n]+?\*\*|`[^`\n]+`|(?:https?:\/\/|live:\/\/)[^\s<>"'`]+)/;
-  const out = [];
-  let rest = String(text == null ? '' : text);
-  let key = 0;
-  while (rest.length) {
-    const m = tokenRe.exec(rest);
-    if (!m) {
-      out.push(rest);
-      break;
-    }
-    if (m.index > 0) out.push(rest.slice(0, m.index));
-    const raw = m[0];
-    if (raw.startsWith('[') && raw.includes('](')) {
-      const idx = raw.indexOf('](');
-      out.push(renderChatLink(`${prefix}-${key++}`, raw.slice(idx + 2, -1), raw.slice(1, idx)));
-    } else if (raw.startsWith('**') && raw.endsWith('**') && raw.length > 4) {
-      out.push(jsx('strong', { key: `${prefix}-${key++}`, class: 'font-semibold text-slate-900' }, raw.slice(2, -2)));
-    } else if (raw.startsWith('`') && raw.endsWith('`')) {
-      out.push(
-        jsx('code', { key: `${prefix}-${key++}`, class: 'rounded bg-slate-100 px-1 py-0.5 font-mono text-[13px] text-slate-700' }, raw.slice(1, -1)),
-      );
-    } else {
-      const linkUrl = raw.replace(/[)\],.;!?*_`]+$/, '');
-      const trailing = raw.slice(linkUrl.length);
-      if (linkUrl) out.push(renderChatLink(`${prefix}-${key++}`, linkUrl));
-      if (trailing) out.push(trailing);
-    }
-    rest = rest.slice(m.index + raw.length);
-  }
-  return out;
-}
-
-function renderChatList(nodes, keyPrefix) {
-  const blocks = [];
-  let i = 0;
-  let groupIndex = 0;
-  while (i < nodes.length) {
-    const ordered = nodes[i].ordered;
-    const group = [];
-    while (i < nodes.length && nodes[i].ordered === ordered) group.push(nodes[i++]);
-    const listClass = ordered ? 'list-decimal space-y-1' : 'list-disc space-y-1';
-    blocks.push(
-      jsx(
-        ordered ? 'ol' : 'ul',
-        { key: `${keyPrefix}-g${groupIndex++}`, class: listClass },
-        ...group.map((item, itemIndex) => {
-          const childKey = `${keyPrefix}-i${groupIndex}-${itemIndex}`;
-          return jsx(
-            'li',
-            { key: itemIndex, class: 'break-words' },
-            ...renderChatInline(item.text, childKey),
-            item.children.length ? renderChatList(item.children, childKey + '-c') : null,
-          );
-        }),
-      ),
-    );
-  }
-  return blocks;
-}
-
-function parseChatTableCells(line) {
-  let body = String(line || '').trim();
-  if (body.startsWith('|')) body = body.slice(1);
-  if (body.endsWith('|')) body = body.slice(0, -1);
-  return body.split('|').map((cell) => cell.trim());
-}
-
-function isChatTableSeparator(line) {
-  const cells = parseChatTableCells(line);
-  return cells.length > 1 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
-}
-
-function renderChatMarkdown(text, keyPrefix) {
-  const prefix = keyPrefix || 'md';
-  const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
-  const blocks = [];
-  let i = 0;
-  let blockIndex = 0;
-  const nextKey = () => `${prefix}-b${blockIndex++}`;
-
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-
-    const fence = /^\s*(```|~~~)/.exec(line);
-    if (fence) {
-      const marker = fence[1];
-      const codeLines = [];
-      i++;
-      while (i < lines.length && !lines[i].trim().startsWith(marker)) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push(
-        jsx(
-          'pre',
-          { key: nextKey(), class: 'overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs leading-6 text-slate-100' },
-          jsx('code', { class: 'font-mono' }, codeLines.join('\n')),
-        ),
-      );
-      continue;
-    }
-
-    const heading = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
-    if (heading) {
-      const level = heading[1].length;
-      const tag = level === 1 ? 'h1' : level === 2 ? 'h2' : level === 3 ? 'h3' : 'h4';
-      const cls =
-        level === 1
-          ? 'text-xl font-semibold tracking-tight text-slate-900'
-          : level === 2
-            ? 'text-lg font-semibold tracking-tight text-slate-900'
-            : level === 3
-              ? 'text-base font-semibold text-slate-900'
-              : 'text-sm font-semibold text-slate-800';
-      blocks.push(jsx(tag, { key: nextKey(), class: cls }, ...renderChatInline(heading[2], `${prefix}-h${blockIndex}`)));
-      i++;
-      continue;
-    }
-
-    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
-      blocks.push(jsx('hr', { key: nextKey(), class: 'border-0 border-t border-slate-200' }));
-      i++;
-      continue;
-    }
-
-    if (/^\s*>/.test(line)) {
-      const quoteLines = [];
-      while (i < lines.length && /^\s*>/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
-        i++;
-      }
-      blocks.push(
-        jsx(
-          'blockquote',
-          { key: nextKey(), class: 'border-l-2 border-slate-300 pl-3 text-slate-600' },
-          ...renderChatMarkdown(quoteLines.join('\n'), `${prefix}-q${blockIndex}`),
-        ),
-      );
-      continue;
-    }
-
-    if (line.includes('|') && i + 1 < lines.length && isChatTableSeparator(lines[i + 1])) {
-      const header = parseChatTableCells(line);
-      const rows = [];
-      i += 2;
-      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-        rows.push(parseChatTableCells(lines[i]));
-        i++;
-      }
-      blocks.push(
-        jsx(
-          'div',
-          { key: nextKey(), class: 'overflow-x-auto rounded-xl border border-slate-200' },
-          jsx(
-            'table',
-            { class: 'w-full border-collapse text-left text-sm' },
-            jsx(
-              'thead',
-              { class: 'bg-slate-50 text-slate-700' },
-              jsx(
-                'tr',
-                null,
-                ...header.map((cell, cellIndex) =>
-                  jsx(
-                    'th',
-                    { key: cellIndex, class: 'whitespace-nowrap px-3 py-2 font-medium' },
-                    ...renderChatInline(cell, `${prefix}-th${blockIndex}-${cellIndex}`),
-                  ),
-                ),
-              ),
-            ),
-            jsx(
-              'tbody',
-              { class: 'divide-y divide-slate-200' },
-              ...rows.map((row, rowIndex) =>
-                jsx(
-                  'tr',
-                  { key: rowIndex },
-                  ...row.map((cell, cellIndex) =>
-                    jsx(
-                      'td',
-                      { key: cellIndex, class: 'px-3 py-2 align-top' },
-                      ...renderChatInline(cell, `${prefix}-td${blockIndex}-${rowIndex}-${cellIndex}`),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-      continue;
-    }
-
-    const listMatch = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
-    if (listMatch) {
-      const roots = [];
-      const stack = [{ indent: -1, children: roots }];
-      while (i < lines.length) {
-        const itemMatch = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
-        if (!itemMatch) break;
-        const indent = itemMatch[1].replace(/\t/g, '  ').length;
-        const ordered = /^\d/.test(itemMatch[2]);
-        const node = { indent, ordered, text: itemMatch[3], children: [] };
-        while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop();
-        stack[stack.length - 1].children.push(node);
-        stack.push({ indent, children: node.children });
-        i++;
-      }
-      blocks.push(...renderChatList(roots, nextKey()));
-      continue;
-    }
-
-    const paraLines = [];
-    while (i < lines.length) {
-      const cur = lines[i];
-      if (!cur.trim()) break;
-      if (/^\s*(```|~~~|#{1,6}\s|>)/.test(cur)) break;
-      if (/^\s*([-*+]|\d+[.)])\s+/.test(cur)) break;
-      if (cur.includes('|') && i + 1 < lines.length && isChatTableSeparator(lines[i + 1])) break;
-      if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(cur)) break;
-      paraLines.push(cur);
-      i++;
-    }
-    if (paraLines.length) {
-      blocks.push(
-        jsx(
-          'p',
-          { key: nextKey(), class: 'break-words whitespace-pre-wrap' },
-          ...renderChatInline(paraLines.join('\n'), `${prefix}-p${blockIndex}`),
-        ),
-      );
+    const matched = /^live:\/\/apps\/([^/?#]+)/.exec(url);
+    if (matched) Promise.resolve(openApp(decodeURIComponent(matched[1]))).catch(() => {});
+  } else if (/^https?:\/\//.test(url)) {
+    try {
+      if (typeof nw !== 'undefined' && nw.Shell && nw.Shell.openExternal) nw.Shell.openExternal(url);
+    } catch {
+      /* ignore */
     }
   }
-  return blocks;
 }
 
 function ChatApp() {
@@ -1342,7 +979,7 @@ function ChatApp() {
                 key: index,
                 class: 'msg user ml-auto max-w-[85%] whitespace-pre-wrap rounded-3xl bg-slate-100 px-4 py-2.5 text-[15px] leading-6 text-slate-900',
               },
-              ...renderChatInline(item.text, `u${index}`),
+              String(item.text == null ? '' : item.text),
             );
           }
           if (item.kind === 'error') {
@@ -1352,7 +989,7 @@ function ChatApp() {
                 key: index,
                 class: 'msg error max-w-full whitespace-pre-wrap rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700',
               },
-              ...renderChatInline(item.text, `e${index}`),
+              String(item.text == null ? '' : item.text),
             );
           }
           return jsx(
@@ -1361,7 +998,11 @@ function ChatApp() {
               key: index,
               class: 'msg assistant max-w-full break-words px-1 text-[15px] leading-7 text-slate-800',
             },
-            jsx('div', { class: 'chat-md flex flex-col gap-3' }, ...renderChatMarkdown(item.text, `a${index}`)),
+            jsx('div', {
+              class: 'chat-md flex flex-col gap-3',
+              dangerouslySetInnerHTML: renderChatHtml(item.text),
+              onClick: onChatMarkdownClick,
+            }),
           );
         }),
         busy
@@ -1388,74 +1029,28 @@ function sessionMessages() {
   return sessionState().messages;
 }
 
-function historyList() {
-  const list = sessionMessages();
-  const out = [];
-  for (const m of list) {
-    if (!m) continue;
-    if (m.role === 'user') {
-      out.push({ role: 'user', content: typeof m.content === 'string' ? m.content : serialize(m.content) });
-    } else if (m.role === 'assistant' && m.content) {
-      out.push({ role: 'assistant', content: String(m.content) });
-    }
-  }
-  return out;
-}
-
 function getSystemPrompt() {
-  return `你是运行在 live runtime 中的编程 agent。整个系统只有一个持久全局作用域 globalThis；没有文件模块、没有 import/export、没有 define/save 工具。运行时宿主是 NW.js 桌面应用：主进程(Node 上下文)拥有全部状态和 React 组件，后台页唯一的 React root 用 portal 渲染所有窗口，窗口只是静态 DOM 容器。
+  return `你是 live runtime 中的编程 agent。系统只有一个持久全局作用域 globalThis；没有文件模块、import/export、define/save 工具。宿主是 NW.js 桌面应用：后台页唯一的 React root 用 portal 渲染所有窗口，窗口只是静态 DOM 容器。
 
-运行时约定：
-- 所有持久定义都是当前全局作用域里的顶层 var/function；用 eval 直接执行代码即可创建或更新定义，已有函数会立即看到新的全局绑定。每个定义会保留原始 TypeScript/TSX 源码（类型注解、注释、JSX），系统以完整源码快照保存应用。测试/验证代码里的临时变量尽量写在 async IIFE 或块作用域内，避免顶层 var 污染持久定义；也可以调用 removeDefs(["名字"]) 清理临时定义。
-- eval 原生支持顶层 await 和 JSX/TSX。JSX 会被编译成对运行时全局工厂 jsx / Fragment 的调用，已适配 React：组件里可以直接使用 React hooks：useState、useEffect、useRef、useMemo、useCallback、useReducer、useContext、useLayoutEffect、useId、useSyncExternalStore。可以用 await 表达式或 await import("node:...")；没有顶层 return；最后一个表达式的值作为结果返回，Promise 会自动 await。需要 Node 内置模块也可同步用 process.getBuiltinModule("node:...")。
-- 组件和普通运行时函数在同一个 Node 上下文执行：可以直接调用全局里的任何函数/state，不需要写 HTTP 服务、路由、fetch 或 API；也没有端口。
-- 持久定义使用顶层 var / function；顶层 let/const 可在当前 eval 内部使用，但不进入 globalThis，也不会写入快照。不要写 import/export 声明。
-- 不要覆盖保留名 state、__kernel、__kernel_stash、任何 Node/JS 标准全局。实现新功能时可以扩展或重定义运行时已有定义（例如 ChatApp、ask、complete、tools、historyList、sessionMessages 等）：修改前先用 search/read 了解现有实现，并用 eval 验证。不要在 eval 中调用 ask() 或覆盖 ask/complete 做测试（会嵌套当前对话），也不要启动 HTTP 服务。
-- state 是唯一持久数据根，独立于应用快照保存；current 工作源码每次 eval 自动更新，历史快照在每轮对话结束时自动生成（仅在定义源码变化时），也可用 snapshot(note?) 手动打检查点；appVersions() 查看快照，await rollbackApp(revision?) 回滚应用源码（不修改 state）。
-- 默认没有对话记忆：对话只保存在当前进程内存里（sessionMessages() / globalThis.__liveSession），关闭或重启即丢失。实现多对话/保存对话功能时，把对话保存进 state 并修改 ChatApp/ask 即可。
-- API Key 通过 readApiKey() 读取，saveApiKey(value) 保存到数据目录；不要在界面中回显已保存的 key。
+核心约定：
+- 持久定义用顶层 var / function，直接写入 globalThis；用 eval 执行代码即可创建或更新定义，已有函数会看到新的全局绑定。每个定义保留原始 TS/TSX 源码并随完整源码快照保存。测试临时变量放在 async IIFE 或块作用域，或调用 removeDefs(["名字"]) 清理。
+- eval 支持顶层 await 和 JSX/TSX；JSX 编译为全局 jsx / Fragment 调用，组件可用 React hooks（useState、useEffect、useRef、useMemo、useCallback、useReducer、useContext、useLayoutEffect、useId、useSyncExternalStore）。可用 await import("node:...") 或 process.getBuiltinModule。没有顶层 return；最后一个表达式作为结果返回。
+- 不要覆盖保留名 state、__kernel 或 Node/JS 标准全局。不要写顶层 import/export。不要覆盖 ask/complete 做测试，也不要启动 HTTP 服务。
+- state 是唯一持久数据根；current 工作源码每次 eval 自动更新，每轮对话结束时自动生成快照，也可用 snapshot(note?)、appVersions()、await rollbackApp(revision?)。对话默认只存在内存 session（关闭即清空）；需要持久对话时保存进 state。API Key 用 readApiKey()/saveApiKey(value)，不要在界面回显。
 
-共享状态与界面（核心：集中式运行时 store）：
-- 所有重要状态和业务逻辑都集中在运行时的 liveStore 里，React 组件只负责订阅和渲染；组件内 useState 只放纯临时的 DOM 状态。这样组件重挂载、重定义或热更新时，业务数据、对话进度、输入内容、busy 状态都不会丢失，逻辑和界面可以各自独立热替换。
-- liveStore API：
-  - liveStore.state = 持久化 state（SQLite 保存）；liveStore.session = 进程内临时 session（对话 messages/items、输入、busy、API Key 面板等，默认无记忆）
-  - liveStore.dispatch('模块/动作名', ({ state, session }, payload) => {...}) 执行具名动作并通知所有窗口；业务逻辑写成运行时里的具名 action 函数，组件只调用它
-  - liveStore.update(mutator, name?) / liveStore.updateSession(mutator, name?) 是简写；updateLive()/updateSession() 也是同一 store 的便捷入口
-  - liveStore.log() 查看最近 300 条动作日志；liveStore.inspect()/liveStore.stats() 查看状态、订阅数、动作历史（调试用）
-- React hooks：useStore(selector?) 返回 { state, session }（可按 selector 取值）；useLive() 订阅并返回 state；useSession() 订阅并返回 session；所有窗口共享同一个 store，任何动作立即同步到所有窗口。
-- 示例（状态和动作在组件外，组件只订阅+dispatch）：
-  function counterInc() {
-    liveStore.dispatch('counter/inc', ({ state }) => { state.count = Number(state.count || 0) + 1; });
-  }
-  function CounterView() {
-    const live = useLive();
-    const count = Number(live.count || 0);
-    return (
-      <div class="flex min-h-screen items-center justify-center bg-neutral-50">
-        <button class="rounded-xl bg-slate-900 px-6 py-3 text-white" onClick={counterInc}>{count}</button>
-      </div>
-    );
-  }
-  var counterApp = defineApp({ name: 'counter', title: '计数器', component: CounterView });
-- 应用规范：
-  var myApp = defineApp({ name: 'my-app', title: '我的应用', component: MyView });
-  component 必须是顶层函数/具名组件（大写名字）；组件不要定义在另一个函数内部或使用匿名箭头函数，确保 React Refresh 可以按定义名热替换。只写组件和状态逻辑，不需要 routes/API/fetch；持久数据放 state，进程内界面/会话状态放 session，统一通过 action + liveStore 修改。
-  使用 openApp('my-app') 打开应用窗口；openAgentWindow() 打开或聚焦对话窗口；重新 eval 更新组件或 action 后，已打开的窗口会自动热更新样式和组件，store 数据保持不变。React 组件就是普通顶层函数（大写名字）：重定义同名组件时由 React Refresh 热替换，hooks 结构不变则保留组件内部 state，hook 结构变化则自动重新挂载；不需要重新执行 defineApp。
-  在回复里用 appUrl('my-app') 得到 live://apps/my-app 链接，用户点击即可打开应用窗口。
-  样式直接用 UnoCSS wind 原子类，默认浅色简洁，例如 class="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-4 text-slate-900"；不要写 CSS 文件。基础样式已做轻量重置：标题/段落无默认 margin，ul/ol 无默认缩进和符号；需要列表时显式使用 list-disc / list-decimal 并加 pl-5。界面不要使用 emoji，图标用 Lucide 图标类（如 i-lucide-plus、i-lucide-flag、i-lucide-arrow-left）。
-  应用顶栏可放「返回 Agent 对话」按钮：onClick={() => openAgentWindow()}。
-- 组件在 Node 主上下文执行，不要在组件或事件处理器里使用 window/document 等浏览器 DOM API；需要 DOM 时用 React ref。输入控件用 value + onChange；按钮用 onClick。
-- 修改对话界面时保持运行时 action + liveStore 模式：ChatApp 相关逻辑在 chatSend/chatSetInput/chatPickStarter/chatSaveKey 等函数中，界面只用 useSession() 渲染；不要在 ChatApp 内复制重要状态到 useState。
-- 验证 UI 时可以直接在 eval 中打开窗口或用 openApp 检查，使用 liveStore.inspect()/liveStore.log() 调试状态流转；不要用 HTTP 请求或端口测试。
-- 涉及棋盘、列表、表格、弹窗等布局时，不要只看 DOM 是否存在或文本内容，必须用 getBoundingClientRect / getComputedStyle 检查关键元素的真实宽高、位置和可见性；验证完成后清理测试数据，交付干净的初始状态。
-- 对用户回复使用中文，简洁说明实现结果和实际验证结果。
+状态与界面：
+- 所有重要状态和业务逻辑集中在 liveStore，组件只订阅和渲染，useState 只放临时 DOM 状态。
+- liveStore.state（持久）；liveStore.session（进程内临时：对话 items、输入、busy、status、API Key 面板）；liveStore.dispatch('模块/动作', ({ state, session }, payload) => {...})；liveStore.update(mutator) / updateSession(mutator)；useLive() / useSession() / useStore(selector?)。
+- 应用注册：var myApp = defineApp({ name: 'my-app', title: '我的应用', component: MyView }); component 必须是顶层具名函数（大写名字），不要嵌套或匿名，确保 React Refresh 能热替换。openApp('my-app') 打开应用窗口，openAgentWindow() 打开或聚焦对话窗口，appUrl('my-app') 返回 live://apps/my-app 链接。
+- 重定义同名组件时 React Refresh 自动热替换：hooks 结构不变保留组件内部 state，hook 结构变化自动重新挂载；不需要重新执行 defineApp。业务逻辑写成具名 action 函数，组件只调用它。
+- 样式用 UnoCSS wind 原子类，浅色简洁；基础样式已重置：标题/段落无默认 margin，ul/ol 无默认缩进和符号，需要列表时显式用 list-disc / list-decimal + pl-5。图标用 Lucide 类（如 i-lucide-plus），不要用 emoji。应用顶栏可放「返回 Agent 对话」按钮：onClick={() => openAgentWindow()}。
+- 组件在 Node 主上下文执行，不要在组件/事件处理器直接用 window/document；需要 DOM 时用 React ref。输入控件用 value + onChange，按钮用 onClick。
+- 修改对话界面时保持 action + liveStore 模式：ChatApp 只通过 useSession() 渲染，逻辑放在 chatSend/chatSetInput/chatPickStarter/chatSaveKey 等函数。
 
-工具：
-- eval(code)：在全局作用域执行脚本，返回最后一个表达式的结果（Promise 自动 await）；这是修改定义和测试的主要方式。
-- search(pattern, context?)：在当前运行时源码视图中搜索。
-- read(start_line?, end_line?)：读取源码视图的行片段。
-
-只保留必要的定义；修改后直接调用测试，系统会自动持久化。`;
+工具与验证：
+- eval(code)：执行脚本，返回最后一个表达式结果；search(pattern, context?)；read(start_line?, end_line?)。
+- 验证 UI 时用 eval/openApp 检查真实 DOM；涉及棋盘、列表、表格、弹窗等布局时用 getBoundingClientRect / getComputedStyle 检查关键元素宽高、位置和可见性；验证后清理测试数据，交付干净初始状态。
+- 对用户回复使用中文，简洁说明实现结果和实际验证结果。`;
 }
 
 async function complete(messages, toolDefs) {
@@ -1576,14 +1171,12 @@ function appVersions() {
 
 async function rollbackApp(revision) {
   const result = await __kernel.rollbackApp(revision);
-  rebuildAppMap();
   await refreshRuntimeUI();
   return result;
 }
 
 function removeDefs(names) {
   const removed = __kernel.deleteDefinitions(Array.isArray(names) ? names : [names]);
-  rebuildAppMap();
   if (typeof nw !== 'undefined') {
     refreshRuntimeUI().catch(() => {});
   }

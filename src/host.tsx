@@ -1,8 +1,8 @@
-// 唯一的 React root：在后台页隐藏 DOM 中挂载，所有可见窗口都是 portal 目标。
-// 组件定义来自运行时 globalThis，窗口页面不再加载 react-dom 或调用 require。
+// 后台页唯一 React root：所有可见窗口都是 portal 目标。
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { ErrorBoundary } from 'react-error-boundary';
 
 interface PortalEntry {
   id: number;
@@ -14,31 +14,29 @@ interface PortalEntry {
 const entries = new Map<number, PortalEntry>();
 const listeners = new Set<() => void>();
 let version = 0;
-let nextPortalId = 1;
+let nextId = 1;
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
-
 function getSnapshot(): number {
   return version;
 }
-
 function emit(): void {
   version++;
   for (const listener of [...listeners]) {
     try {
       listener();
     } catch {
-      /* ignore subscriber errors */
+      /* ignore */
     }
   }
 }
 
-export const liveHost = {
+const liveHost = {
   addPortal(name: string, container: Element, render: () => React.ReactNode): number {
-    const id = nextPortalId++;
+    const id = nextId++;
     entries.set(id, { id, name: String(name || ''), container, render });
     emit();
     return id;
@@ -46,59 +44,25 @@ export const liveHost = {
   removePortal(id: number): void {
     if (entries.delete(id)) emit();
   },
-  inspect(): Array<{ id: number; name: string; container: string }> {
-    return [...entries.values()].map((entry) => ({
-      id: entry.id,
-      name: entry.name,
-      container: String((entry.container as any)?.id || entry.container?.tagName || ''),
-    }));
-  },
 };
 
-class PortalErrorBoundary extends React.Component<
-  { name: string; children?: React.ReactNode },
-  { error: Error | null }
-> {
-  state: { error: Error | null } = { error: null };
-
-  static getDerivedStateFromError(error: Error): { error: Error } {
-    return { error };
-  }
-
-  componentDidCatch(error: Error): void {
-    console.error(`[live] 窗口渲染失败 (${this.props.name}):`, error);
-  }
-
-  render(): React.ReactNode {
-    if (this.state.error) {
-      const message = this.state.error?.message || String(this.state.error);
-      return (
-        <div
-          style={{
-            boxSizing: 'border-box',
-            padding: '24px',
-            fontFamily: 'ui-sans-serif, system-ui, sans-serif',
-            color: '#b91c1c',
-            background: '#fef2f2',
-            minHeight: '100vh',
-          }}
-        >
-          <div style={{ fontWeight: 600, marginBottom: '8px' }}>窗口渲染失败</div>
-          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: '13px' }}>{message}</pre>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
-
-function Host(): React.ReactNode {
+function Host() {
   React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   return (
     <>
       {[...entries.values()].map((entry) =>
         createPortal(
-          <PortalErrorBoundary name={entry.name}>{entry.render()}</PortalErrorBoundary>,
+          <ErrorBoundary
+            onError={(error) => console.error(`[live] 窗口渲染失败 (${entry.name}):`, error)}
+            fallbackRender={({ error }) => (
+              <div style={{ padding: 24, color: '#b91c1c', background: '#fef2f2', minHeight: '100vh' }}>
+                <div style={{ fontWeight: 600 }}>窗口渲染失败</div>
+                <pre style={{ whiteSpace: 'pre-wrap' }}>{(error as Error).message}</pre>
+              </div>
+            )}
+          >
+            {entry.render()}
+          </ErrorBoundary>,
           entry.container,
           String(entry.id),
         ),
@@ -107,18 +71,12 @@ function Host(): React.ReactNode {
   );
 }
 
-let mountedRoot: ReturnType<typeof createRoot> | null = null;
-
-export function mountHost(): ReturnType<typeof createRoot> {
-  if (mountedRoot) return mountedRoot;
-  const hostDocument: Document = (globalThis as any).document;
-  const parent = hostDocument.body || hostDocument.documentElement;
-  const container = hostDocument.createElement('div');
+export function mountHost(): void {
+  const doc = (globalThis as any).document as Document;
+  const container = doc.createElement('div');
   container.id = 'live-portal-host';
   container.style.display = 'none';
-  parent.appendChild(container);
-  mountedRoot = createRoot(container);
-  mountedRoot.render(<Host />);
+  (doc.body || doc.documentElement).appendChild(container);
+  createRoot(container).render(<Host />);
   (globalThis as any).__liveHost = liveHost;
-  return mountedRoot;
 }

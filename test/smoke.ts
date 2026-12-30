@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { Kernel, decodeValue } from '../src/kernel.ts';
+import { Kernel } from '../src/kernel.ts';
 
 const seedFile = fileURLToPath(new URL('../seed/core.tsx', import.meta.url));
 const phase = process.env.SMOKE_PHASE;
@@ -57,7 +57,7 @@ if (!phase) {
   assert.equal(out.result, 10);
   assert.equal(globalThis.y, 5);
 
-  // inspector replMode: 原生顶层 await、async 初始化、动态 import
+  // vm 求值：原生顶层 await、async 初始化、动态 import
   assert.equal(await kernel.run('await Promise.resolve(40) + 2'), 42);
   assert.equal(await kernel.run('var ax = await Promise.resolve(5); ax * 2'), 10);
   assert.equal(globalThis.ax, 5);
@@ -169,7 +169,7 @@ var typedConfig: { label: string } = { label: 'v1' };`);
   assert.equal(Number((dbAfter.prepare('SELECT COUNT(*) AS c FROM snapshots').get() as any).c), snapshotsBefore);
   assert.equal(String((dbAfter.prepare("SELECT value FROM meta WHERE key = 'working_source'").get() as any).value), workingBefore);
   const stateRow = dbAfter.prepare('SELECT data FROM runtime_state WHERE id = 1').get() as any;
-  assert.equal(decodeValue(String(stateRow.data)).autoSaved, 'yes');
+  assert.equal(JSON.parse(String(stateRow.data)).autoSaved, 'yes');
   dbAfter.close();
   assert.equal(existsSync(path.join(dir, 'app.working.ts')), false);
   assert.equal(existsSync(path.join(dir, 'snapshots.json')), false);

@@ -1,131 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { execFile } from 'node:child_process';
-import { isDeepStrictEqual, promisify } from 'node:util';
+import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import * as inspector from 'node:inspector';
 import { DatabaseSync } from 'node:sqlite';
 import { runInThisContext } from 'node:vm';
-
-/** 稳定的 JSON 编解码器：不依赖 V8 内部序列化版本，跨 Node/Electron 版本可读。 */
-export function encodeValue(value: unknown): string {
-  const seen = new Map<object, number>();
-  let nextId = 1;
-  const enc = (v: any): any => {
-    if (v === null || typeof v === 'boolean' || typeof v === 'string') return v;
-    if (typeof v === 'number') {
-      if (Number.isFinite(v) && !Object.is(v, -0)) return v;
-      if (Number.isNaN(v)) return { $t: 'number', v: 'NaN' };
-      if (v === Infinity) return { $t: 'number', v: 'Infinity' };
-      if (v === -Infinity) return { $t: 'number', v: '-Infinity' };
-      return { $t: 'number', v: '-0' };
-    }
-    if (v === undefined) return { $t: 'undefined' };
-    if (typeof v === 'bigint') return { $t: 'bigint', v: v.toString() };
-    if (typeof v === 'function') throw new Error('function could not be cloned');
-    if (typeof v === 'symbol') throw new Error('symbol could not be cloned');
-    if (typeof v !== 'object') throw new Error('unsupported value');
-    if (seen.has(v)) return { $t: 'ref', id: seen.get(v) };
-    const id = nextId++;
-    seen.set(v, id);
-    if (Array.isArray(v)) return { $t: 'array', id, v: v.map(enc) };
-    if (v instanceof Date) return { $t: 'date', id, v: v.toISOString() };
-    if (v instanceof RegExp) return { $t: 'regexp', id, source: v.source, flags: v.flags };
-    if (v instanceof Map) return { $t: 'map', id, v: [...v.entries()].map(([k, val]) => [enc(k), enc(val)]) };
-    if (v instanceof Set) return { $t: 'set', id, v: [...v].map(enc) };
-    if (Buffer.isBuffer(v)) return { $t: 'buffer', id, v: v.toString('base64') };
-    if (ArrayBuffer.isView(v)) {
-      const name = v.constructor && v.constructor.name;
-      if (name !== 'Uint8Array') throw new Error(`${name} could not be cloned`);
-      return { $t: 'typed', id, type: name, v: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') };
-    }
-    const proto = Object.getPrototypeOf(v);
-    if (proto !== Object.prototype && proto !== null) {
-      throw new Error(`${(v.constructor && v.constructor.name) || 'object'} could not be cloned`);
-    }
-    const entries = Object.entries(v).map(([k, val]) => [k, enc(val)]);
-    return { $t: 'object', id, v: entries };
-  };
-  return JSON.stringify(enc(value));
-}
-
-export function decodeValue(text: string): any {
-  const root = JSON.parse(text);
-  const refs = new Map<number, any>();
-  const dec = (node: any): any => {
-    if (node === null || typeof node !== 'object') return node;
-    if (!node.$t) return node;
-    switch (node.$t) {
-      case 'undefined':
-        return undefined;
-      case 'number':
-        if (node.v === 'NaN') return NaN;
-        if (node.v === 'Infinity') return Infinity;
-        if (node.v === '-Infinity') return -Infinity;
-        if (node.v === '-0') return -0;
-        return Number(node.v);
-      case 'bigint':
-        return BigInt(node.v);
-      case 'ref': {
-        if (!refs.has(node.id)) throw new Error('invalid reference');
-        return refs.get(node.id);
-      }
-      case 'array': {
-        const arr: any[] = [];
-        refs.set(node.id, arr);
-        for (const item of node.v) arr.push(dec(item));
-        return arr;
-      }
-      case 'object': {
-        const obj: Record<string, any> = {};
-        refs.set(node.id, obj);
-        for (const [k, val] of node.v) obj[k] = dec(val);
-        return obj;
-      }
-      case 'date': {
-        const d = new Date(node.v);
-        refs.set(node.id, d);
-        return d;
-      }
-      case 'regexp': {
-        const r = new RegExp(node.source, node.flags);
-        refs.set(node.id, r);
-        return r;
-      }
-      case 'map': {
-        const m = new Map();
-        refs.set(node.id, m);
-        for (const [k, val] of node.v) m.set(dec(k), dec(val));
-        return m;
-      }
-      case 'set': {
-        const set = new Set();
-        refs.set(node.id, set);
-        for (const val of node.v) set.add(dec(val));
-        return set;
-      }
-      case 'buffer': {
-        const b = Buffer.from(node.v, 'base64');
-        refs.set(node.id, b);
-        return b;
-      }
-      case 'typed': {
-        const bytes = Buffer.from(node.v, 'base64');
-        let val: any;
-        if (node.type === 'Buffer') val = bytes;
-        else if (node.type === 'Uint8Array') val = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        else throw new Error(`unsupported typed array: ${node.type}`);
-        refs.set(node.id, val);
-        return val;
-      }
-      default:
-        throw new Error(`unsupported encoded type: ${node.$t}`);
-    }
-  };
-  return dec(root);
-}
 
 interface SnapshotMeta {
   revision: number;
@@ -318,105 +197,8 @@ function buildAsyncVmSource(js: string): string {
   return `(async () => {\n${hoisted.join('\n')}\n${body.join('\n')}\n})()`;
 }
 
-const RESERVED = new Set(['state', '__kernel', '__kernel_stash']);
+const RESERVED = new Set(['state', '__kernel']);
 const NAME_RE = /^[A-Za-z_$][\w$]*$/;
-
-function skipString(s: string, i: number, quote: string): number {
-  let j = i + 1;
-  while (j < s.length) {
-    if (s[j] === '\\') j += 2;
-    else if (s[j] === quote) return j + 1;
-    else j++;
-  }
-  return j;
-}
-
-function skipTemplateExpr(s: string, i: number): number {
-  let j = i;
-  let depth = 0;
-  while (j < s.length) {
-    const c = s[j];
-    if (c === "'" || c === '"') {
-      j = skipString(s, j, c);
-      continue;
-    }
-    if (c === '`') {
-      j = skipTemplate(s, j);
-      continue;
-    }
-    if (c === '/' && s[j + 1] === '/') {
-      const nl = s.indexOf('\n', j + 2);
-      j = nl < 0 ? s.length : nl + 1;
-      continue;
-    }
-    if (c === '/' && s[j + 1] === '*') {
-      const close = s.indexOf('*/', j + 2);
-      j = close < 0 ? s.length : close + 2;
-      continue;
-    }
-    if (c === '{') depth++;
-    else if (c === '}') {
-      depth--;
-      if (depth === 0) return j + 1;
-    }
-    j++;
-  }
-  return j;
-}
-
-function skipTemplate(s: string, i: number): number {
-  let j = i + 1;
-  while (j < s.length) {
-    const c = s[j];
-    if (c === '\\') j += 2;
-    else if (c === '`') return j + 1;
-    else if (c === '$' && s[j + 1] === '{') j = skipTemplateExpr(s, j + 1);
-    else j++;
-  }
-  return j;
-}
-
-interface NpmSpecifier {
-  pkg: string;
-  version: string;
-  subpath: string;
-  installSpec: string;
-  bare: string;
-}
-
-function parseNpmSpecifier(specifier: string): NpmSpecifier {
-  const raw = specifier.slice('npm:'.length);
-  if (!raw) throw new Error('无效的 npm: 导入: ' + specifier);
-  let nameEnd: number;
-  if (raw.startsWith('@')) {
-    const first = raw.indexOf('/');
-    if (first < 0) throw new Error('无效的 scoped package: ' + specifier);
-    const second = raw.indexOf('/', first + 1);
-    nameEnd = second < 0 ? raw.length : second;
-  } else {
-    const slash = raw.indexOf('/');
-    nameEnd = slash < 0 ? raw.length : slash;
-  }
-  const namePart = raw.slice(0, nameEnd);
-  const subpath = raw.slice(nameEnd);
-  let pkg = namePart;
-  let version = '';
-  const at = pkg.startsWith('@')
-    ? pkg.indexOf('@', pkg.indexOf('/') + 1)
-    : pkg.indexOf('@');
-  if (at > 0) {
-    version = pkg.slice(at + 1);
-    pkg = pkg.slice(0, at);
-  }
-  if (!pkg) throw new Error('无效的 npm: 导入: ' + specifier);
-  return {
-    pkg,
-    version,
-    subpath,
-    installSpec: version ? `${pkg}@${version}` : pkg,
-    bare: pkg + subpath,
-  };
-}
 
 /** 将独立的动态 import(...) 改写为 __kernel.importModule(...)（AST 方式，避免正则/模板干扰）。 */
 function rewriteDynamicImports(code: string): string {
@@ -441,14 +223,13 @@ function rewriteDynamicImports(code: string): string {
 /**
  * 极简 live runtime（源码快照持久化版）。
  *
- * 唯一作用域是当前 Node realm 的 globalThis；代码通过 inspector
- * Runtime.evaluate({ replMode: true }) 执行：
+ * 唯一作用域是当前 Node realm 的 globalThis；代码通过 vm.runInThisContext 执行：
  * - 原生支持顶层 await，返回值是 live 对象
  * - 顶层 var/function 定义通过 TypeScript AST 捕获原始 TS 源码（保留类型和注释）
  * - 每次 run 更新 working.ts（崩溃恢复用），不生成历史版本
  * - 历史快照是完整的 TS 源文件（snapshots/NNNN.ts）；
  *   自动在 agent 回合结束时通过 snapshotIfChanged 生成，也可手动调用 snapshot(note)
- * - state 独立保存在 runtime-state.json
+ * - state 独立保存在 SQLite runtime_state
  */
 export class Kernel {
   readonly state: Record<string, any>;
@@ -465,32 +246,22 @@ export class Kernel {
   private warned = new Set<string>();
   private removed = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
-  private session: inspector.Session | null = null;
-  private ready: Promise<void> | null = null;
-  private stashObjectId = '';
-  private readonly objectGroup = `live-runtime-${Math.random().toString(36).slice(2)}`;
-  private readonly stashGroup = `live-runtime-stash-${Math.random().toString(36).slice(2)}`;
   private readonly requireFromCwd = createRequire(path.join(process.cwd(), '__live_runtime__.cjs'));
   private readonly requireFromRoot: ReturnType<typeof createRequire>;
   private readonly jsxFactory: string;
   private readonly jsxFragmentFactory: string;
-  private readonly evaluator: 'inspector' | 'vm';
   private readonly moduleOverrides: Record<string, any>;
-  private readonly npmInstalls = new Map<string, Promise<void>>();
-  private readonly historyLimit = 100;
 
   constructor(opts: {
     dir: string;
     state?: Record<string, any>;
     jsxFactory?: string;
     jsxFragmentFactory?: string;
-    evaluator?: 'inspector' | 'vm';
     rootDir?: string;
     modules?: Record<string, any>;
   }) {
     this.jsxFactory = opts.jsxFactory ?? 'jsx';
     this.jsxFragmentFactory = opts.jsxFragmentFactory ?? 'Fragment';
-    this.evaluator = opts.evaluator ?? 'inspector';
     this.moduleOverrides = opts.modules ?? {};
     const runtimeRoot = path.resolve(opts.rootDir ?? process.cwd());
     this.requireFromRoot = createRequire(path.join(runtimeRoot, 'package.json'));
@@ -519,14 +290,6 @@ export class Kernel {
     `);
     this.state = opts.state ?? {};
 
-    if (!Object.prototype.hasOwnProperty.call(globalThis, '__kernel_stash')) {
-      Object.defineProperty(globalThis, '__kernel_stash', {
-        value: { value: undefined as unknown },
-        writable: false,
-        configurable: false,
-        enumerable: false,
-      });
-    }
     Object.defineProperty(globalThis, 'state', {
       value: this.state,
       writable: false,
@@ -546,86 +309,11 @@ export class Kernel {
     }
   }
 
-  private post(method: string, params: Record<string, unknown>): Promise<any> {
-    return new Promise((resolve, reject) => {
-      this.session!.post(method, params, (error: Error | null, result: any) => {
-        if (error) reject(error);
-        else resolve(result);
-      });
-    });
-  }
-
-  private ensureInspector(): Promise<void> {
-    if (!this.ready) this.ready = this.setupInspector();
-    return this.ready;
-  }
-
-  private async setupInspector(): Promise<void> {
-    const session = new inspector.Session();
-    session.connect();
-    this.session = session;
-    await this.post('Runtime.enable', {});
-    const res = await this.post('Runtime.evaluate', {
-      expression: 'globalThis.__kernel_stash',
-      objectGroup: this.stashGroup,
-      silent: true,
-    });
-    this.stashObjectId = res?.result?.objectId;
-    if (!this.stashObjectId) throw new Error('无法创建 inspector stash');
-  }
-
-  /** 将 inspector 返回值转换为当前 realm 的 live JS 值。 */
-  private async toLiveValue(remote: any): Promise<any> {
-    if (!remote) return undefined;
-    if (remote.objectId !== undefined) {
-      const response = await this.post('Runtime.callFunctionOn', {
-        functionDeclaration: 'function(stash) { stash.value = this; }',
-        objectId: remote.objectId,
-        arguments: [{ objectId: this.stashObjectId }],
-        objectGroup: this.objectGroup,
-      });
-      if (response?.exceptionDetails) throw new Error('无法取回 live value');
-      const value = (globalThis as any).__kernel_stash.value;
-      (globalThis as any).__kernel_stash.value = undefined;
-      return value;
-    }
-    if (remote.type === 'undefined') return undefined;
-    if (Object.prototype.hasOwnProperty.call(remote, 'value')) return remote.value;
-    if (remote.unserializableValue !== undefined) {
-      const u = String(remote.unserializableValue);
-      if (u === 'NaN') return NaN;
-      if (u === 'Infinity') return Infinity;
-      if (u === '-Infinity') return -Infinity;
-      if (u === '-0') return -0;
-      if (u.endsWith('n')) {
-        try {
-          return BigInt(u.slice(0, -1));
-        } catch {
-          return u;
-        }
-      }
-      return u;
-    }
-    return undefined;
-  }
-
-  private async exceptionToError(details: any, result: any): Promise<unknown> {
-    try {
-      const value = await this.toLiveValue(details.exception ?? result);
-      if (value instanceof Error) return value;
-      return new Error(String(value));
-    } catch {
-      return new Error(details?.text || 'evaluation failed');
-    }
-  }
-
   /** 在当前全局作用域运行脚本，replMode 原生支持顶层 await。 */
   async run(
     code: string,
     opts: { timeout?: number; capture?: boolean; save?: boolean; protect?: boolean } = {},
   ): Promise<any> {
-    if (this.evaluator === 'inspector') await this.ensureInspector();
-
     let failure: unknown = null;
     let failed = false;
     let value: any;
@@ -633,46 +321,19 @@ export class Kernel {
     try {
       parsed = parseDefinitionSources(code);
     } catch {
-      /* 语法错误由 inspector 执行阶段报告 */
+      /* 语法错误在执行阶段报告 */
     }
 
     try {
-      const js = this.compileCode(code);
-      if (this.evaluator === 'vm') {
-        const source = buildAsyncVmSource(js);
-        value = await runInThisContext(source, {
-          filename: 'live-runtime.js',
-          displayErrors: true,
-          timeout: opts.timeout ?? 30_000,
-        });
-      } else {
-        const response = await this.post('Runtime.evaluate', {
-          expression: `${js}\n//# sourceURL=live-runtime.js`,
-          replMode: true,
-          awaitPromise: false,
-          returnByValue: false,
-          generatePreview: false,
-          throwOnSideEffect: false,
-          timeout: opts.timeout ?? 30_000,
-          objectGroup: this.objectGroup,
-        });
-        if (response?.exceptionDetails) {
-          failure = await this.exceptionToError(response.exceptionDetails, response.result);
-          failed = true;
-        } else {
-          value = await this.toLiveValue(response.result);
-          if (value && typeof value.then === 'function') value = await value;
-        }
-      }
+      const source = buildAsyncVmSource(this.compileCode(code));
+      value = await runInThisContext(source, {
+        filename: 'live-runtime.js',
+        displayErrors: true,
+        timeout: opts.timeout ?? 30_000,
+      });
     } catch (error) {
       failed = true;
       failure = error;
-    } finally {
-      try {
-        await this.post('Runtime.releaseObjectGroup', { objectGroup: this.objectGroup });
-      } catch {
-        /* ignore */
-      }
     }
 
     if (opts.protect !== false) {
@@ -713,11 +374,6 @@ export class Kernel {
     return opts.rewriteImports === false ? js : rewriteDynamicImports(js);
   }
 
-  /** 通用 TS/TSX 转换：去掉类型并转换 JSX，不执行代码。 */
-  transform(code: string): string {
-    return this.compileCode(code, { rewriteImports: false });
-  }
-
   /** 取某个顶层定义的原始 TS/TSX 源码。 */
   definitionSource(name: string): string | undefined {
     return this.sources.get(name);
@@ -737,7 +393,7 @@ export class Kernel {
     throw new Error('无法解析模块: ' + target);
   }
 
-  private requireModulePath(filePath: string, options?: Record<string, any>): any {
+  private requireModulePath(filePath: string): any {
     if (/\.json$/i.test(filePath)) {
       return { default: this.requireFromCwd(filePath) };
     }
@@ -745,100 +401,21 @@ export class Kernel {
   }
 
   /** 运行时动态 import 的解析入口（由代码里的 import(...) 改写而来）。 */
-  async importModule(specifier: string, options?: Record<string, any>): Promise<any> {
-    const importOptions =
-      options && typeof options === 'object' && Object.keys(options).length
-        ? options.with || options.assert
-          ? options
-          : { with: options }
-        : undefined;
+  async importModule(specifier: string): Promise<any> {
     const target = String(specifier);
     if (Object.prototype.hasOwnProperty.call(this.moduleOverrides, target)) {
       return this.moduleOverrides[target];
     }
-    if (target.startsWith('npm:')) {
-      return await this.importNpm(target, importOptions);
-    }
-    if (target.startsWith('node:')) {
-      return this.requireFromCwd(target);
-    }
-    if (target.startsWith('data:')) {
-      return await import(target, importOptions as any);
-    }
-    if (target.startsWith('file:')) {
-      return this.requireModulePath(fileURLToPath(target), importOptions);
-    }
-    if (path.isAbsolute(target) || /^[A-Za-z]:[\\/]/.test(target)) {
-      return this.requireModulePath(target, importOptions);
-    }
+    if (target.startsWith('node:')) return this.requireFromCwd(target);
+    if (target.startsWith('file:')) return this.requireModulePath(fileURLToPath(target));
+    if (path.isAbsolute(target) || /^[A-Za-z]:[\\/]/.test(target)) return this.requireModulePath(target);
     let resolved: string;
     try {
       resolved = this.requireFromCwd.resolve(target);
     } catch {
       resolved = this.requireFromRoot.resolve(target);
     }
-    return this.requireModulePath(resolved, importOptions);
-  }
-
-  private npmDir(spec: string): string {
-    const dir = path.join(this.dataDir, 'npm');
-    const name = 'npm-' + Buffer.from(spec).toString('base64url');
-    return path.join(dir, name);
-  }
-
-  private ensureNpmPackage(pkgDir: string, pkgName: string, version: string, installSpec: string): Promise<void> {
-    const prev = this.npmInstalls.get(pkgDir) ?? Promise.resolve();
-    const next = prev.then(async () => {
-      const pkgJson = path.join(pkgDir, 'node_modules', ...pkgName.split('/'), 'package.json');
-      let installedVersion = '';
-      if (existsSync(pkgJson)) {
-        try {
-          installedVersion = String(JSON.parse(readFileSync(pkgJson, 'utf8')).version ?? '');
-        } catch {
-          /* ignore */
-        }
-      }
-      if (existsSync(pkgJson) && (!version || installedVersion === version)) return;
-      mkdirSync(pkgDir, { recursive: true });
-      const manifest = path.join(pkgDir, 'package.json');
-      if (!existsSync(manifest)) {
-        writeFileSync(manifest, JSON.stringify({ name: 'live-runtime-npm', private: true }, null, 2) + '\n');
-      }
-      console.error(`[kernel] npm install ${installSpec}`);
-      const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-      await promisify(execFile)(
-        npm,
-        [
-          'install',
-          '--prefix',
-          pkgDir,
-          '--no-save',
-          '--no-package-lock',
-          '--ignore-scripts',
-          '--no-audit',
-          '--no-fund',
-          installSpec,
-        ],
-        { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
-      );
-    });
-    this.npmInstalls.set(
-      pkgDir,
-      next.catch(() => {}),
-    );
-    return next;
-  }
-
-  private async importNpm(specifier: string, attributes?: Record<string, string>): Promise<any> {
-    const parsed = parseNpmSpecifier(specifier);
-    const pkgDir = this.npmDir(parsed.installSpec);
-    await this.ensureNpmPackage(pkgDir, parsed.pkg, parsed.version, parsed.installSpec);
-    const shimName = 'entry-' + Buffer.from(parsed.bare).toString('base64url').slice(0, 32) + '.mjs';
-    const shim = path.join(pkgDir, shimName);
-    const source = `export * as pkg from ${JSON.stringify(parsed.bare)};\n`;
-    if (!existsSync(shim) || readFileSync(shim, 'utf8') !== source) writeFileSync(shim, source);
-    const mod = this.requireFromCwd(shim);
-    return mod.pkg ?? mod.default?.pkg ?? mod;
+    return this.requireModulePath(resolved);
   }
 
   private renderSource(): string {
@@ -944,10 +521,6 @@ export class Kernel {
     return [...this.sources.keys()].map((name) => ({ name, kind: 'source' }));
   }
 
-  definitionsCount(): number {
-    return this.sources.size;
-  }
-
   private async applySourceSnapshot(source: string): Promise<void> {
     const parsed = parseDefinitionSources(source);
     const targetNames = new Set(parsed.declarations.map((d) => d.name));
@@ -1028,40 +601,13 @@ export class Kernel {
         .run(revision, at, meta.note, source, meta.definitions);
       this.setMeta('current_revision', String(revision));
       this.setMeta('working_source', source);
-      this.pruneSnapshots(revision);
     });
     this.snapshotHistory.push(meta);
     this.snapshotHistory.sort((a, b) => a.revision - b.revision);
-    this.pruneMemorySnapshots(revision);
     this.currentRevision = revision;
     this.currentSnapshotSource = source;
     this.lastWorkingSource = source;
     return { revision, at, created: true };
-  }
-
-  private pruneSnapshots(currentRevision: number): void {
-    const rows = this.db
-      .prepare('SELECT revision FROM snapshots ORDER BY revision DESC')
-      .all() as Array<{ revision: number }>;
-    if (rows.length <= this.historyLimit) return;
-    const keep = new Set(rows.slice(0, this.historyLimit).map((r) => Number(r.revision)));
-    keep.add(currentRevision);
-    const del = this.db.prepare('DELETE FROM snapshots WHERE revision = ?');
-    for (const row of rows) {
-      const rev = Number(row.revision);
-      if (!keep.has(rev)) del.run(rev);
-    }
-  }
-
-  private pruneMemorySnapshots(currentRevision: number): void {
-    if (this.snapshotHistory.length <= this.historyLimit) return;
-    const keep = new Set(
-      this.snapshotHistory
-        .slice(-this.historyLimit)
-        .map((s) => s.revision),
-    );
-    keep.add(currentRevision);
-    this.snapshotHistory = this.snapshotHistory.filter((s) => keep.has(s.revision));
   }
 
   snapshotIfChanged(note = ''): { revision: number; at: string; created: boolean } {
@@ -1117,10 +663,6 @@ export class Kernel {
     return { from, to: target.revision };
   }
 
-  hasPersistedState(): boolean {
-    return this.dbHasData();
-  }
-
   /** 初始化种子源文件（解析顶层定义源码，写 working 并生成 baseline 快照）。 */
   async loadSeed(file: string): Promise<void> {
     const source = readFileSync(file, 'utf8');
@@ -1173,8 +715,13 @@ export class Kernel {
     this.lastWorkingSource = '';
     this.writeWorking(true);
     const row = this.db.prepare('SELECT data FROM runtime_state WHERE id = 1').get() as any;
-    const stateEncoded = row ? String(row.data) : encodeValue({});
-    const restoredState = decodeValue(stateEncoded) as Record<string, any>;
+    const stateEncoded = row ? String(row.data) : '{}';
+    let restoredState: Record<string, any> = {};
+    try {
+      restoredState = JSON.parse(stateEncoded);
+    } catch {
+      restoredState = {};
+    }
     for (const key of Object.keys(this.state)) delete this.state[key];
     if (restoredState && typeof restoredState === 'object') Object.assign(this.state, restoredState);
     this.lastStateEncoded = stateEncoded;
@@ -1183,7 +730,7 @@ export class Kernel {
 
   private saveState(force = false): boolean {
     try {
-      const encoded = encodeValue(this.state);
+      const encoded = JSON.stringify(this.state);
       if (!force && encoded === this.lastStateEncoded) return false;
       this.tx(() => {
         this.db
@@ -1246,7 +793,7 @@ export class Kernel {
       }
       if (!dirty) continue;
       changed.push(key);
-      if (key === 'state' || key === '__kernel' || key === '__kernel_stash') continue;
+      if (key === 'state' || key === '__kernel') continue;
       try {
         Object.defineProperty(globalThis, key, saved);
       } catch {
